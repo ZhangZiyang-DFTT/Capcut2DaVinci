@@ -1,0 +1,21 @@
+# Build & packaging artifacts
+build/
+dist/
+output/
+*.dmg
+*.app/
+*.dylib
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# macOS
+.DS_Store
+
+# Local private drafts, scratch research, and personal handoff notes
+samples/
+research/
+HANDOFF.md

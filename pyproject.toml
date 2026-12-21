@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "capcut2davinci"
+version = "0.3.1"
+description = "Bidirectional Jianying / CapCut <-> DaVinci Resolve timeline converter (FCP7 XML, AAF, SRT/Title subtitles, and graded clip round-trip relink)."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = ["pyaaf2>=1.7.0"]
+
+[project.scripts]
+capcut2davinci = "capcut2davinci.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
