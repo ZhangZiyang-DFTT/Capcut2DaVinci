@@ -216,6 +216,7 @@ def _cmd_relink_xml(args: argparse.Namespace) -> int:
             reset_transform=bool(args.reset_transform),
             preserve_audio=not args.no_preserve_audio,
             copy_media=not bool(args.no_copy_media),
+            relink_mode=args.mode,
         )
     except Exception as exc:
         if args.json_result:
@@ -228,7 +229,10 @@ def _cmd_relink_xml(args: argparse.Namespace) -> int:
         print(json.dumps(payload, ensure_ascii=False))
     else:
         print(f"New draft created: {payload['new_draft_dir']}")
+        print(f"Mode:              {payload['relink_mode']}")
         print(f"Matched segments:  {payload['matched_count']}/{payload['total_segments']}")
+        if payload.get("stacked_tracks_count", 0) > 0:
+            print(f"Stacked tracks:    {payload['stacked_tracks_count']} graded track(s)")
         if payload["audio_preserved_count"] > 0:
             print(f"Audio preserved:   {payload['audio_preserved_count']} segment(s)")
         for w in payload["warnings"]:
@@ -298,6 +302,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_rel.add_argument("--timeline", help="Specific timeline ID or name")
     p_rel.add_argument("--no-probe", action="store_true", help="Skip ffprobe media inspection")
     p_rel.add_argument("--relink-dir", action="append", default=[], help="Directory to search for moved graded media files")
+    p_rel.add_argument(
+        "--mode",
+        choices=["stack", "replace"],
+        default="stack",
+        help="Relink mode: stack (default, keep original tracks hidden to preserve all audio/effects & add graded tracks right above) or replace (in-place)",
+    )
     p_rel.add_argument("--reset-transform", action="store_true", help="Reset Jianying scale/position/rotation when sizing is baked in Resolve")
     p_rel.add_argument("--no-preserve-audio", action="store_true", help="Do not preserve original embedded audio when graded clip has no audio")
     p_rel.add_argument("--copy-media", action="store_true", help="Copy graded clips into <new_draft>/Resources/local (enabled by default)")

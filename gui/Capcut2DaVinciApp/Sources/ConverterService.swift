@@ -210,9 +210,10 @@ final class ConverterService: Sendable {
         probeMedia: Bool,
         resetTransform: Bool,
         preserveAudio: Bool,
-        copyMedia: Bool
+        copyMedia: Bool,
+        relinkMode: String
     ) async throws -> RelinkResultResponse {
-        var args = ["relink-xml", draftPath, "--xml", xmlPath, "-o", outputDir, "--json-result"]
+        var args = ["relink-xml", draftPath, "--xml", xmlPath, "-o", outputDir, "--mode", relinkMode, "--json-result"]
         if !newDraftName.isEmpty { args.append(contentsOf: ["--name", newDraftName]) }
         if !relinkDir.isEmpty { args.append(contentsOf: ["--relink-dir", relinkDir]) }
         if !probeMedia { args.append("--no-probe") }

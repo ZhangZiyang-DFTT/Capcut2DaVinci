@@ -280,6 +280,7 @@ def _build_preview_dict(
         "unmatched_count": len(refs) - matched_count,
         "online_count": online_count,
         "audio_preserve_count": audio_preserve_count,
+        "stacked_tracks_count": len({refs[i].track_order for i in matches}),
         "jianying_drafts_root": str(DEFAULT_JIANYING_DRAFTS_ROOT),
         "items": items,
         "warnings": list(xml_tl.warnings),
@@ -432,6 +433,431 @@ def _register_in_root_meta(
         return False
 
 
+_AUDIO_ONLY_BUCKETS = {
+    "audio_fades",
+    "audio_effects",
+    "beats",
+    "audio_balances",
+    "audio_track_indexes",
+}
+_SPATIAL_KF_PROPS = {
+    "KFTypePositionX",
+    "KFTypePositionY",
+    "KFTypeScaleX",
+    "KFTypeScaleY",
+    "UNIFORM_SCALE",
+    "KFTypeRotation",
+}
+
+
+def _build_material_id_lookup(materials: Dict[str, Any]) -> Dict[str, Tuple[str, Dict[str, Any]]]:
+    lookup: Dict[str, Tuple[str, Dict[str, Any]]] = {}
+    for bucket, items in materials.items():
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if isinstance(item, dict) and "id" in item:
+                lookup[str(item["id"])] = (bucket, item)
+    return lookup
+
+
+def _clone_extra_material_refs(
+    orig_refs: Sequence[str],
+    materials: Dict[str, Any],
+    lookup: Dict[str, Tuple[str, Dict[str, Any]]],
+    id_remap: Dict[str, str],
+) -> List[str]:
+    """Deep-copy visual extra_material_refs with fresh UUIDs, excluding audio-only objects."""
+    new_refs: List[str] = []
+    for ref_id in orig_refs:
+        sid = str(ref_id)
+        found = lookup.get(sid)
+        if not found:
+            continue
+        bucket, orig_obj = found
+        if bucket in _AUDIO_ONLY_BUCKETS:
+            continue
+        if sid in id_remap:
+            new_refs.append(id_remap[sid])
+            continue
+        cloned = copy.deepcopy(orig_obj)
+        new_id = str(uuid.uuid4()).upper()
+        cloned["id"] = new_id
+        materials.setdefault(bucket, []).append(cloned)
+        lookup[new_id] = (bucket, cloned)
+        id_remap[sid] = new_id
+        new_refs.append(new_id)
+    return new_refs
+
+
+def _clone_visual_keyframes(orig_kfs: Any) -> List[Dict[str, Any]]:
+    """Deep-copy visual common_keyframes (dropping KFTypeVolume) with fresh UUIDs."""
+    if not isinstance(orig_kfs, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    for kf in orig_kfs:
+        if not isinstance(kf, dict):
+            continue
+        prop = str(kf.get("keyframe_property") or kf.get("property_type") or "")
+        if prop == "KFTypeVolume":
+            continue
+        cloned = copy.deepcopy(kf)
+        if "id" in cloned:
+            cloned["id"] = str(uuid.uuid4()).upper()
+        for list_key in ("keyframe_list", "keyframes"):
+            pts = cloned.get(list_key)
+            if isinstance(pts, list):
+                for pt in pts:
+                    if isinstance(pt, dict) and "id" in pt:
+                        pt["id"] = str(uuid.uuid4()).upper()
+        out.append(cloned)
+    return out
+
+
+def _sync_virtual_store(new_draft_dir: Path, new_local_ids: Sequence[str]) -> None:
+    if not new_local_ids:
+        return
+    vs_path = new_draft_dir / "draft_virtual_store.json"
+    if not vs_path.is_file():
+        return
+    try:
+        vs = json.loads(vs_path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return
+    buckets = vs.get("draft_virtual_store")
+    if not isinstance(buckets, list):
+        return
+    target_bucket = next((b for b in buckets if isinstance(b, dict) and b.get("type") == 1), None)
+    if target_bucket is None:
+        return
+    values = target_bucket.setdefault("value", [])
+    existing = {str(v.get("child_id") or "") for v in values if isinstance(v, dict)}
+    changed = False
+    for lid in new_local_ids:
+        if lid and lid not in existing:
+            values.append({"child_id": lid, "parent_id": ""})
+            existing.add(lid)
+            changed = True
+    if changed:
+        vs_path.write_text(json.dumps(vs, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+
+
+def _apply_track_render_index(track: Dict[str, Any], new_ri: int, *, is_overlay: bool) -> None:
+    if is_overlay or new_ri > 0:
+        track["flag"] = 2
+    for seg in track.get("segments") or []:
+        if new_ri > 0:
+            seg["render_index"] = new_ri
+            seg["track_render_index"] = new_ri
+        else:
+            seg.pop("render_index", None)
+            seg.pop("track_render_index", None)
+
+
+def _hide_original_video_track(track: Dict[str, Any]) -> None:
+    """Hide a Jianying 12.0 video track (eye off) while leaving audio/effects intact."""
+    track["attribute"] = int(track.get("attribute") or 0) | 2
+    for seg in track.get("segments") or []:
+        seg["track_attribute"] = int(seg.get("track_attribute") or 0) | 2
+
+
+def _stage_graded_media_path(
+    xc: XmlVideoClip,
+    new_draft_dir: Path,
+    copy_media: bool,
+    copied_cache: Dict[str, str],
+) -> str:
+    if copy_media and xc.media_exists and xc.media_path:
+        if xc.media_path in copied_cache:
+            return copied_cache[xc.media_path]
+        local_res_dir = new_draft_dir / "Resources" / "local"
+        local_res_dir.mkdir(parents=True, exist_ok=True)
+        dest_filename = f"{uuid.uuid4().hex[:8]}_{os.path.basename(xc.media_path)}"
+        dest_file = local_res_dir / dest_filename
+        shutil.copy2(xc.media_path, dest_file)
+        placeholder = f"{DRAFT_PLACEHOLDER_PREFIX}/Resources/local/{dest_filename}"
+        copied_cache[xc.media_path] = placeholder
+        return placeholder
+    return xc.media_path
+
+
+def _patch_segment_for_graded_clip(
+    seg: Dict[str, Any],
+    target_mat: Dict[str, Any],
+    xc: XmlVideoClip,
+    tl_dur_us: int,
+    unit: str,
+    stored_path: str,
+    reset_transform: bool,
+    meta_by_local_id: Dict[str, Dict[str, Any]],
+    warnings: List[str],
+) -> None:
+    new_dur_raw = xc.media_duration_us * 1000 if unit == "ns" else xc.media_duration_us
+    target_mat["path"] = stored_path
+    target_mat["material_name"] = xc.media_name
+    if xc.media_width > 0:
+        target_mat["width"] = xc.media_width
+    if xc.media_height > 0:
+        target_mat["height"] = xc.media_height
+    if new_dur_raw > 0:
+        target_mat["duration"] = new_dur_raw
+    target_mat["has_audio"] = bool(xc.media_has_audio)
+
+    new_src_start_us = max(0, xc.source_in_us)
+    is_normal_speed = abs(xc.speed_ratio - 1.0) < 1e-2 and not xc.reverse
+    new_src_dur_us = tl_dur_us if is_normal_speed else max(1, xc.source_out_us - xc.source_in_us)
+    if xc.media_duration_us > 0 and new_src_start_us + new_src_dur_us > xc.media_duration_us:
+        if xc.media_duration_us >= new_src_dur_us:
+            new_src_start_us = max(0, xc.media_duration_us - new_src_dur_us)
+            warnings.append(
+                f"调色片段 '{xc.media_name}' 尾部余量不足，已自动前移源起点以匹配剪辑时长。"
+            )
+        else:
+            warnings.append(
+                f"调色片段 '{xc.media_name}' 总时长短于时间线片段长度，已按文件全长填充。"
+            )
+            new_src_start_us = 0
+            new_src_dur_us = xc.media_duration_us
+
+    seg["source_timerange"] = {
+        "start": new_src_start_us * 1000 if unit == "ns" else new_src_start_us,
+        "duration": new_src_dur_us * 1000 if unit == "ns" else new_src_dur_us,
+    }
+
+    if reset_transform:
+        clip_cfg = seg.setdefault("clip", {})
+        clip_cfg["scale"] = {"x": 1.0, "y": 1.0}
+        clip_cfg["transform"] = {"x": 0.0, "y": 0.0}
+        clip_cfg["rotation"] = 0.0
+        kfs = seg.get("common_keyframes") or []
+        if isinstance(kfs, list):
+            seg["common_keyframes"] = [
+                kf
+                for kf in kfs
+                if str(kf.get("keyframe_property") or kf.get("property_type") or "") not in _SPATIAL_KF_PROPS
+            ]
+
+    local_id = str(target_mat.get("local_material_id") or "")
+    meta_it = meta_by_local_id.get(local_id)
+    if meta_it is not None:
+        meta_it["file_Path"] = stored_path
+        meta_it["extra_info"] = xc.media_name
+        if xc.media_width > 0:
+            meta_it["width"] = xc.media_width
+        if xc.media_height > 0:
+            meta_it["height"] = xc.media_height
+        if new_dur_raw > 0:
+            meta_it["duration"] = new_dur_raw
+
+
+def _clone_video_material(
+    orig_mat: Dict[str, Any],
+    videos_list: List[Dict[str, Any]],
+    meta_items: List[Dict[str, Any]],
+    meta_by_local_id: Dict[str, Dict[str, Any]],
+    new_local_ids: List[str],
+) -> Dict[str, Any]:
+    new_mat = copy.deepcopy(orig_mat)
+    new_mid = str(uuid.uuid4()).upper()
+    new_local_id = str(uuid.uuid4()).lower()
+    new_mat["id"] = new_mid
+    new_mat["local_material_id"] = new_local_id
+    new_mat["unique_id"] = uuid.uuid4().hex
+    videos_list.append(new_mat)
+
+    orig_meta = meta_by_local_id.get(str(orig_mat.get("local_material_id") or ""))
+    if orig_meta is not None:
+        cloned_meta = copy.deepcopy(orig_meta)
+        cloned_meta["id"] = new_local_id
+    else:
+        cloned_meta = {
+            "ai_group_type": "",
+            "create_time": int(time.time()),
+            "duration": int(orig_mat.get("duration") or 0),
+            "enter_from": 0,
+            "extra_info": str(orig_mat.get("material_name") or ""),
+            "file_Path": str(orig_mat.get("path") or ""),
+            "height": int(orig_mat.get("height") or 0),
+            "id": new_local_id,
+            "import_time": int(time.time()),
+            "import_time_ms": int(time.time() * 1_000_000),
+            "item_source": 1,
+            "material_color_tag": "",
+            "md5": "",
+            "metetype": "video",
+            "roughcut_time_range": {"duration": -1, "start": -1},
+            "sub_time_range": {"duration": -1, "start": -1},
+            "type": 0,
+            "width": int(orig_mat.get("width") or 0),
+        }
+    meta_items.append(cloned_meta)
+    meta_by_local_id[new_local_id] = cloned_meta
+    new_local_ids.append(new_local_id)
+    return new_mat
+
+
+def _apply_stacked_relink(
+    raw: Dict[str, Any],
+    orig_draft_dir: Path,
+    new_draft_dir: Path,
+    refs: List[_DraftVideoSegRef],
+    matches: Dict[int, Tuple[XmlVideoClip, float]],
+    unit: str,
+    copy_media: bool,
+    reset_transform: bool,
+    meta_items: List[Dict[str, Any]],
+    meta_by_local_id: Dict[str, Dict[str, Any]],
+    warnings: List[str],
+) -> Tuple[int, List[str]]:
+    """Stack cloned graded video tracks right above each matched original video track.
+
+    Original matched tracks are hidden (attribute |= 2, track_attribute |= 2) with all
+    audio/effects/keyframes untouched. Interleaved unmatched video tracks stay untouched
+    at their exact relative layer order (e.g. V1 < V1_graded < V2 < V2_graded < V3_logo).
+    """
+    materials = raw.setdefault("materials", {})
+    videos_list: List[Dict[str, Any]] = materials.setdefault("videos", [])
+    mat_lookup = _build_material_id_lookup(materials)
+    copied_cache: Dict[str, str] = {}
+    new_local_ids: List[str] = []
+
+    raw_tracks: List[Dict[str, Any]] = raw.get("tracks") or []
+    refs_by_track_raw: Dict[int, Dict[int, Tuple[int, _DraftVideoSegRef]]] = {}
+    for idx, ref in enumerate(refs):
+        refs_by_track_raw.setdefault(ref.track_idx_raw, {})[ref.seg_idx_raw] = (idx, ref)
+
+    # Sort original video tracks in ascending render_index order (V1, V2, ...)
+    orig_video_entries: List[Tuple[int, int, Dict[str, Any]]] = []
+    non_video_tracks: List[Dict[str, Any]] = []
+    for raw_t_idx, tr in enumerate(raw_tracks):
+        if str(tr.get("type") or "") == "video":
+            segs = tr.get("segments") or []
+            r_idx = tr.get("render_index")
+            if r_idx is None and segs:
+                r_idx = segs[0].get("track_render_index", segs[0].get("render_index", 0))
+            orig_video_entries.append((int(r_idx or 0), raw_t_idx, tr))
+        else:
+            non_video_tracks.append(tr)
+    orig_video_entries.sort(key=lambda item: (item[0], item[1]))
+
+    old_max_v_ri = max((item[0] for item in orig_video_entries), default=-1)
+    matched_raw_tracks = {refs[idx].track_idx_raw for idx in matches}
+
+    new_video_tracks: List[Dict[str, Any]] = []
+    next_ri = 0
+    stacked_tracks_count = 0
+    external_audio_count = 0
+
+    for order_idx, (_, raw_t_idx, orig_tr) in enumerate(orig_video_entries):
+        _apply_track_render_index(orig_tr, next_ri, is_overlay=(order_idx > 0))
+        new_video_tracks.append(orig_tr)
+        next_ri += 1
+
+        if raw_t_idx not in matched_raw_tracks:
+            continue
+
+        # Hide original video track eye while preserving audio & advanced audio effects
+        _hide_original_video_track(orig_tr)
+
+        seg_map = refs_by_track_raw.get(raw_t_idx, {})
+        for _, ref in seg_map.values():
+            seg_vol = float(ref.seg.get("volume", 1.0))
+            seg_mute = bool(ref.seg.get("mute", False))
+            if ref.orig_has_audio and (not seg_mute) and seg_vol > 1e-4:
+                is_bundled = ref.orig_path.startswith("##_draftpath_placeholder_") or (
+                    ref.orig_resolved_path and str(orig_draft_dir) in ref.orig_resolved_path
+                )
+                if not is_bundled:
+                    external_audio_count += 1
+
+        # Clone track immediately above its original track to preserve multi-track occlusion
+        graded_tr = copy.deepcopy(orig_tr)
+        graded_tr["id"] = str(uuid.uuid4()).upper()
+        graded_tr["is_default_name"] = False
+        graded_tr["name"] = f"V{order_idx + 1} 调色回批"
+        graded_tr["flag"] = 2
+        graded_tr["attribute"] = int(graded_tr.get("attribute") or 0) & ~2
+
+        id_remap: Dict[str, str] = {}
+        cloned_segs = graded_tr.get("segments") or []
+        for seg_idx, cloned_seg in enumerate(cloned_segs):
+            cloned_seg["id"] = str(uuid.uuid4()).upper()
+            if "track_attribute" in cloned_seg:
+                cleared = int(cloned_seg.get("track_attribute") or 0) & ~2
+                if cleared == 0:
+                    cloned_seg.pop("track_attribute", None)
+                else:
+                    cloned_seg["track_attribute"] = cleared
+            # Mute upper graded track so original bottom track plays all audio without doubling
+            cloned_seg["volume"] = 0.0
+
+            orig_extra = cloned_seg.get("extra_material_refs") or []
+            if orig_extra:
+                cloned_seg["extra_material_refs"] = _clone_extra_material_refs(
+                    orig_extra, materials, mat_lookup, id_remap
+                )
+            if "common_keyframes" in cloned_seg:
+                cloned_seg["common_keyframes"] = _clone_visual_keyframes(
+                    cloned_seg.get("common_keyframes")
+                )
+
+            ref_pair = seg_map.get(seg_idx)
+            if ref_pair is None:
+                continue
+            ref_global_idx, ref = ref_pair
+            match_pair = matches.get(ref_global_idx)
+            if match_pair is None:
+                # Unmatched item (e.g. PNG LOGO on same track) stays visible using original material
+                continue
+
+            xc, _ = match_pair
+            cloned_mat = _clone_video_material(
+                ref.mat, videos_list, meta_items, meta_by_local_id, new_local_ids
+            )
+            cloned_seg["material_id"] = cloned_mat["id"]
+            stored_path = _stage_graded_media_path(xc, new_draft_dir, copy_media, copied_cache)
+            _patch_segment_for_graded_clip(
+                cloned_seg,
+                cloned_mat,
+                xc,
+                ref.tl_dur_us,
+                unit,
+                stored_path,
+                reset_transform,
+                meta_by_local_id,
+                warnings,
+            )
+
+        _apply_track_render_index(graded_tr, next_ri, is_overlay=True)
+        new_video_tracks.append(graded_tr)
+        next_ri += 1
+        stacked_tracks_count += 1
+
+    new_max_v_ri = max((next_ri - 1), -1)
+    delta = max(0, new_max_v_ri - old_max_v_ri)
+
+    # Shift upper non-video/non-audio tracks (text/effect/filter/sticker) so they stay on top
+    if delta > 0:
+        for tr in non_video_tracks:
+            if str(tr.get("type") or "") == "audio":
+                continue
+            for seg in tr.get("segments") or []:
+                for key in ("render_index", "track_render_index"):
+                    val = seg.get(key)
+                    if isinstance(val, int) and val <= new_max_v_ri:
+                        seg[key] = val + delta
+
+    raw["render_index_track_mode_on"] = True
+    raw["tracks"] = new_video_tracks + non_video_tracks
+
+    if external_audio_count > 0:
+        warnings.append(
+            f"底层原轨中有 {external_audio_count} 个带声音片段仍引用外部原素材路径；本机打开可正常发声，"
+            "如需跨机发给他人并保留原声，请一并携带原素材或让达芬奇输出含音频调色片。"
+        )
+    return stacked_tracks_count, new_local_ids
+
+
 def relink_graded_xml_to_draft(
     draft_path: Path,
     xml_path: Path,
@@ -444,8 +870,18 @@ def relink_graded_xml_to_draft(
     reset_transform: bool = False,
     preserve_audio: bool = True,
     copy_media: bool = True,
+    relink_mode: str = "stack",
 ) -> Dict[str, Any]:
-    """Clone an existing Jianying draft and replace matched video clips from a graded FCP7 XML."""
+    """Clone an existing Jianying draft and apply graded FCP7 XML clips.
+
+    relink_mode:
+      - "stack" (default): keep original video tracks with eye off (attribute|=2) so all
+        original audio, noise reduction, voice effects, and volume keyframes remain 100%
+        intact; insert cloned graded video tracks immediately above each matched track.
+      - "replace": replace matched video segments in place.
+    """
+    if relink_mode not in ("stack", "replace"):
+        raise ValueError(f"Unsupported relink_mode: {relink_mode!r} (expected 'stack' or 'replace')")
     loaded = discover_draft_timelines(Path(draft_path), auto_decrypt=True)
     entry = (
         next((t for t in loaded.timelines if t.timeline_id == timeline_id or t.name == timeline_id), None)
@@ -509,151 +945,104 @@ def relink_graded_xml_to_draft(
     preserved_audio_segments: List[Dict[str, Any]] = []
     warnings = list(preview["warnings"])
     copied_cache: Dict[str, str] = {}
+    new_local_ids: List[str] = []
+    stacked_tracks_count = 0
 
-    for idx, ref in enumerate(refs):
-        pair = matches.get(idx)
-        if pair is None:
-            continue
-        xc, _ = pair
+    if relink_mode == "stack":
+        stacked_tracks_count, new_local_ids = _apply_stacked_relink(
+            raw=raw,
+            orig_draft_dir=orig_draft_dir,
+            new_draft_dir=new_draft_dir,
+            refs=refs,
+            matches=matches,
+            unit=unit,
+            copy_media=copy_media,
+            reset_transform=reset_transform,
+            meta_items=meta_items,
+            meta_by_local_id=meta_by_local_id,
+            warnings=warnings,
+        )
+    else:
+        for idx, ref in enumerate(refs):
+            pair = matches.get(idx)
+            if pair is None:
+                continue
+            xc, _ = pair
 
-        orig_mid = str(ref.mat["id"])
-        if mat_usage.get(orig_mid, 1) > 1:
-            new_mat = copy.deepcopy(ref.mat)
-            new_mid = str(uuid.uuid4()).upper()
-            new_local_id = str(uuid.uuid4()).lower()
-            new_mat["id"] = new_mid
-            new_mat["local_material_id"] = new_local_id
-            new_mat["unique_id"] = uuid.uuid4().hex
-            videos_list.append(new_mat)
-            ref.seg["material_id"] = new_mid
-            target_mat = new_mat
-            orig_meta = meta_by_local_id.get(str(ref.mat.get("local_material_id") or ""))
-            if orig_meta is not None:
-                cloned_meta = copy.deepcopy(orig_meta)
-                cloned_meta["id"] = new_local_id
-                meta_items.append(cloned_meta)
-                meta_by_local_id[new_local_id] = cloned_meta
-        else:
-            target_mat = ref.mat
-
-        # Determine final media path stored in the draft
-        stored_path = xc.media_path
-        if copy_media and xc.media_exists and xc.media_path:
-            if xc.media_path in copied_cache:
-                stored_path = copied_cache[xc.media_path]
+            orig_mid = str(ref.mat["id"])
+            if mat_usage.get(orig_mid, 1) > 1:
+                target_mat = _clone_video_material(
+                    ref.mat, videos_list, meta_items, meta_by_local_id, new_local_ids
+                )
+                ref.seg["material_id"] = target_mat["id"]
             else:
-                local_res_dir = new_draft_dir / "Resources" / "local"
-                local_res_dir.mkdir(parents=True, exist_ok=True)
-                dest_filename = f"{uuid.uuid4().hex[:8]}_{os.path.basename(xc.media_path)}"
-                dest_file = local_res_dir / dest_filename
-                shutil.copy2(xc.media_path, dest_file)
-                stored_path = f"{DRAFT_PLACEHOLDER_PREFIX}/Resources/local/{dest_filename}"
-                copied_cache[xc.media_path] = stored_path
+                target_mat = ref.mat
 
-        # Preserve original embedded audio on a dedicated audio track if graded clip has no audio
-        seg_vol = float(ref.seg.get("volume", 1.0))
-        seg_mute = bool(ref.seg.get("mute", False))
-        if (
-            preserve_audio
-            and ref.orig_has_audio
-            and (not seg_mute)
-            and seg_vol > 1e-4
-            and xc.media_exists
-            and (not xc.media_has_audio)
-        ):
-            orig_audio_mat_id = str(uuid.uuid4()).upper()
-            audios_list.append(
+            stored_path = _stage_graded_media_path(xc, new_draft_dir, copy_media, copied_cache)
+
+            # Preserve original embedded audio on a dedicated audio track if graded clip has no audio
+            seg_vol = float(ref.seg.get("volume", 1.0))
+            seg_mute = bool(ref.seg.get("mute", False))
+            if (
+                preserve_audio
+                and ref.orig_has_audio
+                and (not seg_mute)
+                and seg_vol > 1e-4
+                and xc.media_exists
+                and (not xc.media_has_audio)
+            ):
+                orig_audio_mat_id = str(uuid.uuid4()).upper()
+                audios_list.append(
+                    {
+                        "id": orig_audio_mat_id,
+                        "type": "extract_music",
+                        "name": f"{ref.orig_name} (原声)",
+                        "duration": max(ref.orig_dur_us, int(ref.mat.get("duration") or 0)),
+                        "path": ref.orig_path,
+                    }
+                )
+                a_seg: Dict[str, Any] = {
+                    "id": str(uuid.uuid4()).upper(),
+                    "material_id": orig_audio_mat_id,
+                    "source_timerange": {
+                        "start": ref.orig_in_us,
+                        "duration": ref.orig_dur_us,
+                    },
+                    "target_timerange": {
+                        "start": ref.tl_start_us,
+                        "duration": ref.tl_dur_us,
+                    },
+                    "volume": seg_vol,
+                    "mute": False,
+                    "extra_material_refs": [],
+                }
+                preserved_audio_segments.append(a_seg)
+                ref.seg["volume"] = 0.0
+
+            _patch_segment_for_graded_clip(
+                ref.seg,
+                target_mat,
+                xc,
+                ref.tl_dur_us,
+                unit,
+                stored_path,
+                reset_transform,
+                meta_by_local_id,
+                warnings,
+            )
+
+        if preserved_audio_segments:
+            raw.setdefault("tracks", []).append(
                 {
-                    "id": orig_audio_mat_id,
-                    "type": "extract_music",
-                    "name": f"{ref.orig_name} (原声)",
-                    "duration": max(ref.orig_dur_us, int(ref.mat.get("duration") or 0)),
-                    "path": ref.orig_path,
+                    "id": str(uuid.uuid4()).upper(),
+                    "type": "audio",
+                    "is_default_name": False,
+                    "name": "原片同期声（回批保留）",
+                    "segments": preserved_audio_segments,
                 }
             )
-            a_seg: Dict[str, Any] = {
-                "id": str(uuid.uuid4()).upper(),
-                "material_id": orig_audio_mat_id,
-                "source_timerange": {
-                    "start": ref.orig_in_us,
-                    "duration": ref.orig_dur_us,
-                },
-                "target_timerange": {
-                    "start": ref.tl_start_us,
-                    "duration": ref.tl_dur_us,
-                },
-                "volume": seg_vol,
-                "mute": False,
-                "extra_material_refs": [],
-            }
-            preserved_audio_segments.append(a_seg)
-            ref.seg["volume"] = 0.0
 
-        # Patch video material metadata
-        new_dur_raw = xc.media_duration_us * 1000 if unit == "ns" else xc.media_duration_us
-        target_mat["path"] = stored_path
-        target_mat["material_name"] = xc.media_name
-        if xc.media_width > 0:
-            target_mat["width"] = xc.media_width
-        if xc.media_height > 0:
-            target_mat["height"] = xc.media_height
-        if new_dur_raw > 0:
-            target_mat["duration"] = new_dur_raw
-        target_mat["has_audio"] = bool(xc.media_has_audio)
-
-        # Patch segment source_timerange for graded Individual Clips (with or without handles)
-        new_src_start_us = max(0, xc.source_in_us)
-        is_normal_speed = abs(xc.speed_ratio - 1.0) < 1e-2 and not xc.reverse
-        new_src_dur_us = ref.tl_dur_us if is_normal_speed else max(1, xc.source_out_us - xc.source_in_us)
-        if xc.media_duration_us > 0 and new_src_start_us + new_src_dur_us > xc.media_duration_us:
-            if xc.media_duration_us >= new_src_dur_us:
-                new_src_start_us = max(0, xc.media_duration_us - new_src_dur_us)
-            else:
-                new_src_start_us = 0
-                new_src_dur_us = xc.media_duration_us
-
-        ref.seg["source_timerange"] = {
-            "start": new_src_start_us * 1000 if unit == "ns" else new_src_start_us,
-            "duration": new_src_dur_us * 1000 if unit == "ns" else new_src_dur_us,
-        }
-
-        if reset_transform:
-            clip_cfg = ref.seg.setdefault("clip", {})
-            clip_cfg["scale"] = {"x": 1.0, "y": 1.0}
-            clip_cfg["transform"] = {"x": 0.0, "y": 0.0}
-            clip_cfg["rotation"] = 0.0
-            kfs = ref.seg.get("common_keyframes") or []
-            if isinstance(kfs, list):
-                ref.seg["common_keyframes"] = [
-                    kf
-                    for kf in kfs
-                    if str(kf.get("keyframe_property") or kf.get("property_type") or "")
-                    not in ("KFTypePositionX", "KFTypePositionY", "KFTypeScaleX", "KFTypeScaleY", "UNIFORM_SCALE", "KFTypeRotation")
-                ]
-
-        # Sync draft_meta_info entry if present
-        local_id = str(target_mat.get("local_material_id") or "")
-        meta_it = meta_by_local_id.get(local_id)
-        if meta_it is not None:
-            meta_it["file_Path"] = stored_path
-            meta_it["extra_info"] = xc.media_name
-            if xc.media_width > 0:
-                meta_it["width"] = xc.media_width
-            if xc.media_height > 0:
-                meta_it["height"] = xc.media_height
-            if new_dur_raw > 0:
-                meta_it["duration"] = new_dur_raw
-
-    if preserved_audio_segments:
-        raw.setdefault("tracks", []).append(
-            {
-                "id": str(uuid.uuid4()).upper(),
-                "type": "audio",
-                "is_default_name": False,
-                "name": "原片同期声（回批保留）",
-                "segments": preserved_audio_segments,
-            }
-        )
+    _sync_virtual_store(new_draft_dir, new_local_ids)
 
     new_draft_id = str(uuid.uuid4()).upper()
     now_us = int(time.time() * 1_000_000)
@@ -688,6 +1077,8 @@ def relink_graded_xml_to_draft(
         "new_draft_dir": str(new_draft_dir),
         "new_draft_name": final_name,
         "new_draft_id": new_draft_id,
+        "relink_mode": relink_mode,
+        "stacked_tracks_count": stacked_tracks_count,
         "jianying_drafts_root": str(DEFAULT_JIANYING_DRAFTS_ROOT),
         "registered_in_jianying": registered_in_home,
         "total_segments": preview["total_segments"],

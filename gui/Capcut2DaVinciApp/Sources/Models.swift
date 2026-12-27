@@ -371,6 +371,33 @@ enum AppMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum RelinkMode: String, CaseIterable, Identifiable {
+    case stack = "上层叠轨（推荐）"
+    case replace = "原地替换"
+
+    var id: String { rawValue }
+    var cliValue: String {
+        switch self {
+        case .stack: return "stack"
+        case .replace: return "replace"
+        }
+    }
+    var subtitle: String {
+        switch self {
+        case .stack: return "原轨关画面保原声 · 上层叠调色轨"
+        case .replace: return "直接在原视频轨替换片段"
+        }
+    }
+    var detailTooltip: String {
+        switch self {
+        case .stack:
+            return "在每条有匹配镜头的原视频轨正上方克隆叠放一条静音的调色轨（严格保持多轨遮挡顺序，不盖住未调色叠层/字幕/特效），并关闭原轨「眼睛」隐藏原画面——原片同期声、人声降噪、变声、音频关键帧 100% 保留，随时点眼睛 A/B 对比。"
+        case .replace:
+            return "直接在原视频轨上把匹配片段替换成调色独立片段（无额外视频轨）。若调色片无音轨且开启保原声，会拆出一条同步音轨引用原片声音。"
+        }
+    }
+}
+
 struct RelinkPreviewResponse: Codable {
     let draftName: String
     let draftDir: String
@@ -381,6 +408,7 @@ struct RelinkPreviewResponse: Codable {
     let unmatchedCount: Int
     let onlineCount: Int
     let audioPreserveCount: Int
+    let stackedTracksCount: Int?
     let jianyingDraftsRoot: String
     let items: [RelinkMatchItemModel]
     let warnings: [String]
@@ -395,6 +423,7 @@ struct RelinkPreviewResponse: Codable {
         case unmatchedCount = "unmatched_count"
         case onlineCount = "online_count"
         case audioPreserveCount = "audio_preserve_count"
+        case stackedTracksCount = "stacked_tracks_count"
         case jianyingDraftsRoot = "jianying_drafts_root"
         case items, warnings
     }
@@ -441,6 +470,8 @@ struct RelinkResultResponse: Codable {
     let newDraftDir: String
     let newDraftName: String
     let newDraftId: String
+    let relinkMode: String?
+    let stackedTracksCount: Int?
     let jianyingDraftsRoot: String
     let registeredInJianying: Bool
     let totalSegments: Int
@@ -454,6 +485,8 @@ struct RelinkResultResponse: Codable {
         case newDraftDir = "new_draft_dir"
         case newDraftName = "new_draft_name"
         case newDraftId = "new_draft_id"
+        case relinkMode = "relink_mode"
+        case stackedTracksCount = "stacked_tracks_count"
         case jianyingDraftsRoot = "jianying_drafts_root"
         case registeredInJianying = "registered_in_jianying"
         case totalSegments = "total_segments"

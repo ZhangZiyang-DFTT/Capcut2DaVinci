@@ -25,6 +25,7 @@ final class AppViewModel: ObservableObject {
     @Published var relinkXmlPath: String = ""
     @Published var relinkMediaDir: String = ""
     @Published var relinkNewDraftName: String = ""
+    @Published var relinkMode: RelinkMode = .stack
     @Published var relinkPreserveTransform: Bool = true
     @Published var relinkPreserveAudio: Bool = true
     @Published var relinkCopyMedia: Bool = true
@@ -309,7 +310,8 @@ final class AppViewModel: ObservableObject {
                 probeMedia: probeMedia,
                 resetTransform: !relinkPreserveTransform,
                 preserveAudio: relinkPreserveAudio,
-                copyMedia: relinkCopyMedia
+                copyMedia: relinkCopyMedia,
+                relinkMode: relinkMode.cliValue
             )
             relinkResult = res
         } catch {

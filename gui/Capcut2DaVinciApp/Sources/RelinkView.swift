@@ -134,9 +134,13 @@ struct RelinkView: View {
                 }
                 pillBadge("在线 \(preview.onlineCount)/\(preview.matchedCount)", color: preview.onlineCount == preview.matchedCount ? .blue : .orange)
                     .help("已匹配到的调色独立片段中，在当前磁盘可直接读取的文件数")
-                if preview.audioPreserveCount > 0 {
+                if preview.audioPreserveCount > 0 && vm.relinkMode == .replace {
                     pillBadge("保原声 \(preview.audioPreserveCount)", color: .teal)
                         .help("这些原镜头带同期声但调色独立片段没有音轨，导出时会自动拆出同步音轨保留原片声音")
+                }
+                if vm.relinkMode == .stack, let st = preview.stackedTracksCount, st > 0 {
+                    pillBadge("叠放 +\(st) 轨", color: .indigo)
+                        .help("将在对应原视频轨正上方新建 \(st) 条静音调色轨，并自动关闭原轨眼睛保留所有原声与音频效果")
                 }
             }
 
@@ -178,7 +182,7 @@ struct RelinkView: View {
                                     Text(item.gradedName)
                                         .font(.caption.weight(.medium))
                                         .lineLimit(1)
-                                    if item.willPreserveAudio {
+                                    if item.willPreserveAudio && vm.relinkMode == .replace {
                                         Text("保原声")
                                             .font(.system(size: 9, weight: .semibold))
                                             .foregroundStyle(.teal)
@@ -237,24 +241,77 @@ struct RelinkView: View {
                 .font(.headline)
 
             VStack(alignment: .leading, spacing: 8) {
+                hintLabel(
+                    "回批方式",
+                    hint: "推荐「上层叠轨」：保持多轨遮挡顺序，在每条有匹配镜头的原视频轨正上方新建静音调色轨，并关闭原轨眼睛保留全部原声、降噪、变声与音频关键帧；「原地替换」则在原轨直接替换片段。",
+                    width: 108
+                )
+                HStack(spacing: 10) {
+                    ForEach(RelinkMode.allCases) { mode in
+                        Button {
+                            vm.relinkMode = mode
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack {
+                                    Text(mode.rawValue)
+                                        .font(.subheadline.weight(.semibold))
+                                        .lineLimit(1)
+                                    Spacer()
+                                    if vm.relinkMode == mode {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                                }
+                                Text(mode.subtitle)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(
+                                vm.relinkMode == mode
+                                ? Color.accentColor.opacity(0.10)
+                                : Color.primary.opacity(0.03),
+                                in: RoundedRectangle(cornerRadius: 9)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 9)
+                                    .strokeBorder(
+                                        vm.relinkMode == mode
+                                        ? Color.accentColor
+                                        : Color.primary.opacity(0.10),
+                                        lineWidth: vm.relinkMode == mode ? 1.5 : 1
+                                    )
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .help(mode.detailTooltip)
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
                 Toggle(
                     "保留原剪映缩放与位置变换（推荐：达芬奇独立片段未烘焙缩放）",
                     isOn: Binding(get: { vm.relinkPreserveTransform }, set: { vm.relinkPreserveTransform = $0 })
                 )
                 .help("开启时会保留原剪映片段里的缩放、位移、旋转与相关关键帧。若在达芬奇 Deliver 页渲染独立片段时已经按时间线尺寸烘焙了缩放与位置，请取消勾选以免在剪映里二次放大。")
-                Toggle(
-                    "调色片无音轨时自动保留原片声音",
-                    isOn: Binding(
-                        get: { vm.relinkPreserveAudio },
-                        set: { val in
-                            vm.relinkPreserveAudio = val
-                            if !vm.relinkXmlPath.isEmpty {
-                                Task { await vm.refreshRelinkPreview() }
+                if vm.relinkMode == .replace {
+                    Toggle(
+                        "调色片无音轨时自动保留原片声音",
+                        isOn: Binding(
+                            get: { vm.relinkPreserveAudio },
+                            set: { val in
+                                vm.relinkPreserveAudio = val
+                                if !vm.relinkXmlPath.isEmpty {
+                                    Task { await vm.refreshRelinkPreview() }
+                                }
                             }
-                        }
+                        )
                     )
-                )
-                .help("若原剪映视频片段含有未静音的同期声，而达芬奇输出的调色独立片段未勾选音频（纯画面），软件会自动新增一条同步音轨引用原片原声并把调色片本身音量归零。")
+                    .help("若原剪映视频片段含有未静音的同期声，而达芬奇输出的调色独立片段未勾选音频（纯画面），软件会自动新增一条同步音轨引用原片原声并把调色片本身音量归零。")
+                }
                 Toggle(
                     "拷贝调色片进新草稿 Resources/local（默认开启，别人拿到工程可直接打开）",
                     isOn: Binding(get: { vm.relinkCopyMedia }, set: { vm.relinkCopyMedia = $0 })
@@ -352,6 +409,9 @@ struct RelinkView: View {
 
             HStack(spacing: 8) {
                 pillBadge("已替换 \(result.matchedCount)/\(result.totalSegments) 镜头", color: .green)
+                if let st = result.stackedTracksCount, st > 0 {
+                    pillBadge("新建上层调色轨 \(st) 条", color: .indigo)
+                }
                 if result.audioPreservedCount > 0 {
                     pillBadge("已保留原声 \(result.audioPreservedCount) 段", color: .teal)
                 }
