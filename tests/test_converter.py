@@ -488,9 +488,12 @@ class TestSyntheticFeatures(unittest.TestCase):
                 comps = list(af.content.toplevel())
                 self.assertEqual(len(comps), 1)
                 pic_slots = [s for s in comps[0].slots if s.media_kind == "Picture"]
-                self.assertEqual(len(pic_slots), 2)
-                self.assertEqual(pic_slots[0].segment.length, 574)
-                self.assertEqual(pic_slots[1].segment.length, 574)
+                self.assertEqual(len(pic_slots), 1)
+                self.assertEqual(pic_slots[0].segment.__class__.__name__, "NestedScope")
+                sub_v_slots = list(pic_slots[0].segment.slots)
+                self.assertEqual(len(sub_v_slots), 2)
+                self.assertEqual(sub_v_slots[0].length, 574)
+                self.assertEqual(sub_v_slots[1].length, 574)
                 # Verify 5 MasterMobs with external NetworkLocators
                 self.assertEqual(len(list(af.content.mastermobs())), 5)
 
@@ -804,6 +807,502 @@ class TestSyntheticFeatures(unittest.TestCase):
             relinked_by_name = {a.name: a for a in tl_relinked.media.values()}
             self.assertTrue(relinked_by_name["A001_C002.mp4"].exists)
             self.assertEqual(Path(relinked_by_name["A001_C002.mp4"].path).resolve(), relink_clip.resolve())
+
+    def test_still_photo_3h_duration_does_not_misdetect_nanoseconds(self) -> None:
+        raw = {
+            "id": "PHOTO-US-TEST",
+            "name": "Photo3h",
+            "fps": 24.0,
+            "duration": 10_000_000,
+            "canvas_config": {"width": 1440, "height": 1080},
+            "materials": {
+                "videos": [
+                    {
+                        "id": "m-photo",
+                        "type": "photo",
+                        "path": "/tmp/black.png",
+                        "material_name": "黑场",
+                        "duration": 10_800_000_000,  # 3 hours in us (Jianying default for photos)
+                        "width": 1440,
+                        "height": 1080,
+                    }
+                ]
+            },
+            "tracks": [
+                {
+                    "id": "t1",
+                    "type": "video",
+                    "segments": [
+                        {
+                            "id": "s1",
+                            "material_id": "m-photo",
+                            "source_timerange": {"start": 0, "duration": 10_000_000},
+                            "target_timerange": {"start": 0, "duration": 10_000_000},
+                        }
+                    ],
+                }
+            ],
+        }
+        tl = parse_draft_to_timeline(raw, probe_media=False)
+        self.assertEqual(tl.time_unit, "us")
+        self.assertEqual(tl.duration_us, 10_000_000)
+        self.assertEqual(tl.tracks[0].segments[0].target_duration_us, 10_000_000)
+
+    def test_compound_clip_recursive_flattening(self) -> None:
+        raw = {
+            "id": "COMPOUND-TEST",
+            "name": "CompoundTest",
+            "fps": 24.0,
+            "duration": 10_000_000,
+            "canvas_config": {"width": 1920, "height": 1080},
+            "materials": {
+                "videos": [
+                    {
+                        "id": "m-comp-v",
+                        "type": "video",
+                        "path": "",
+                        "material_name": "复合片段3",
+                        "duration": 4_000_000,
+                        "width": 1920,
+                        "height": 1080,
+                    }
+                ],
+                "audios": [
+                    {
+                        "id": "m-comp-a",
+                        "type": "extract_music",
+                        "path": "",
+                        "name": "复合片段5",
+                        "duration": 6_000_000,
+                    }
+                ],
+                "drafts": [
+                    {
+                        "id": "draft-v-id",
+                        "name": "复合片段3",
+                        "draft": {
+                            "id": "SUB-V",
+                            "fps": 24.0,
+                            "duration": 4_000_000,
+                            "canvas_config": {"width": 1920, "height": 1080},
+                            "materials": {
+                                "videos": [
+                                    {
+                                        "id": "sub-v1",
+                                        "type": "video",
+                                        "path": "/media/real_shot.mp4",
+                                        "material_name": "real_shot.mp4",
+                                        "duration": 10_000_000,
+                                        "width": 1920,
+                                        "height": 1080,
+                                    }
+                                ],
+                                "speeds": [
+                                    {"id": "sub-spd", "type": "speed", "speed": 2.0}
+                                ],
+                            },
+                            "tracks": [
+                                {
+                                    "id": "sub-tv1",
+                                    "type": "video",
+                                    "segments": [
+                                        {
+                                            "id": "sub-sv1",
+                                            "material_id": "sub-v1",
+                                            "source_timerange": {"start": 0, "duration": 4_000_000},
+                                            "target_timerange": {"start": 0, "duration": 2_000_000},
+                                            "speed": 2.0,
+                                            "extra_material_refs": ["sub-spd"],
+                                        },
+                                        {
+                                            "id": "sub-sv2",
+                                            "material_id": "sub-v1",
+                                            "source_timerange": {"start": 5_000_000, "duration": 4_000_000},
+                                            "target_timerange": {"start": 2_000_000, "duration": 2_000_000},
+                                            "speed": 2.0,
+                                            "extra_material_refs": ["sub-spd"],
+                                        },
+                                    ],
+                                }
+                            ],
+                        },
+                    },
+                    {
+                        "id": "draft-a-id",
+                        "name": "复合片段5",
+                        "draft": {
+                            "id": "SUB-A",
+                            "fps": 24.0,
+                            "duration": 6_000_000,
+                            "canvas_config": {"width": 1920, "height": 1080},
+                            "materials": {
+                                "audios": [
+                                    {
+                                        "id": "sub-a1",
+                                        "type": "extract_music",
+                                        "path": "/media/voice_1.mov",
+                                        "name": "voice_1.mov",
+                                        "duration": 6_000_000,
+                                    },
+                                    {
+                                        "id": "sub-a2",
+                                        "type": "music",
+                                        "path": "/media/bgm_2.flac",
+                                        "name": "bgm_2.flac",
+                                        "duration": 6_000_000,
+                                    },
+                                ]
+                            },
+                            "tracks": [
+                                {
+                                    "id": "sub-ta1",
+                                    "type": "audio",
+                                    "segments": [
+                                        {
+                                            "id": "sub-sa1",
+                                            "material_id": "sub-a1",
+                                            "source_timerange": {"start": 0, "duration": 4_000_000},
+                                            "target_timerange": {"start": 0, "duration": 4_000_000},
+                                            "volume": 0.8,
+                                        }
+                                    ],
+                                },
+                                {
+                                    "id": "sub-ta2",
+                                    "type": "audio",
+                                    "segments": [
+                                        {
+                                            "id": "sub-sa2",
+                                            "material_id": "sub-a2",
+                                            "source_timerange": {"start": 1_000_000, "duration": 3_000_000},
+                                            "target_timerange": {"start": 1_000_000, "duration": 3_000_000},
+                                            "volume": 0.5,
+                                        }
+                                    ],
+                                },
+                            ],
+                        },
+                    },
+                ],
+            },
+            "tracks": [
+                {
+                    "id": "main-v",
+                    "type": "video",
+                    "segments": [
+                        {
+                            "id": "seg-comp-v",
+                            "material_id": "m-comp-v",
+                            "source_timerange": {"start": 0, "duration": 4_000_000},
+                            "target_timerange": {"start": 1_000_000, "duration": 4_000_000},
+                            "extra_material_refs": ["draft-v-id"],
+                        }
+                    ],
+                },
+                {
+                    "id": "main-a",
+                    "type": "audio",
+                    "segments": [
+                        {
+                            "id": "seg-comp-a",
+                            "material_id": "m-comp-a",
+                            "source_timerange": {"start": 1_000_000, "duration": 3_000_000},
+                            "target_timerange": {"start": 2_000_000, "duration": 3_000_000},
+                            "volume": 0.5,
+                            "extra_material_refs": ["draft-a-id"],
+                        }
+                    ],
+                },
+            ],
+        }
+
+        tl = parse_draft_to_timeline(raw, probe_media=False)
+        v_tracks = [t for t in tl.tracks if t.track_type == "video"]
+        a_tracks = [t for t in tl.tracks if t.track_type == "audio"]
+        # Video compound expanded into 2 real segments at 1s..3s and 3s..5s with speed 2.0
+        self.assertEqual(len(v_tracks), 1)
+        self.assertEqual(len(v_tracks[0].segments), 2)
+        self.assertEqual(v_tracks[0].segments[0].target_start_us, 1_000_000)
+        self.assertEqual(v_tracks[0].segments[0].target_duration_us, 2_000_000)
+        self.assertAlmostEqual(v_tracks[0].segments[0].speed.speed, 2.0, places=3)
+        self.assertEqual(v_tracks[0].segments[1].target_start_us, 3_000_000)
+        self.assertEqual(v_tracks[0].segments[1].source_start_us, 5_000_000)
+        # Audio compound expanded across 2 audio tracks, clipped to wrapper [1s..4s] and volume multiplied
+        self.assertEqual(len(a_tracks), 2)
+        self.assertEqual(a_tracks[0].segments[0].target_start_us, 2_000_000)
+        self.assertEqual(a_tracks[0].segments[0].target_duration_us, 3_000_000)
+        self.assertEqual(a_tracks[0].segments[0].source_start_us, 1_000_000)
+        self.assertAlmostEqual(a_tracks[0].segments[0].volume, 0.4, places=3)
+        self.assertEqual(a_tracks[1].segments[0].target_start_us, 2_000_000)
+        self.assertEqual(a_tracks[1].segments[0].target_duration_us, 3_000_000)
+        # Wrapper empty-path compound materials should be pruned (no offline warnings for them)
+        self.assertFalse(any("复合片段" in w and "not found" in w for w in tl.warnings))
+
+    def test_aaf_crop_keyframes_timewarp_and_offline_reels(self) -> None:
+        import aaf2
+
+        raw = {
+            "id": "AAF-FULL-TEST",
+            "name": "AAFFull",
+            "fps": 24.0,
+            "duration": 6_000_000,
+            "canvas_config": {"width": 1440, "height": 1080},
+            "materials": {
+                "videos": [
+                    {
+                        "id": "m-crop",
+                        "type": "video",
+                        "path": "/nonexistent/clip_crop.mov",
+                        "material_name": "clip_crop.mov",
+                        "duration": 20_000_000,
+                        "width": 1920,
+                        "height": 1080,
+                        "crop": {
+                            "upper_left_x": 0.25,
+                            "upper_right_x": 0.75,
+                            "upper_left_y": 0.0,
+                            "lower_left_y": 1.0,
+                        },
+                    },
+                    {
+                        "id": "m-black",
+                        "type": "photo",
+                        "path": "/nonexistent/black.png",
+                        "material_name": "黑场",
+                        "duration": 10_800_000_000,
+                        "width": 1920,
+                        "height": 1080,
+                    },
+                ],
+                "speeds": [{"id": "sp-2x", "type": "speed", "speed": 2.0}],
+            },
+            "tracks": [
+                {
+                    "id": "vt1",
+                    "type": "video",
+                    "segments": [
+                        {
+                            "id": "s-crop-kf",
+                            "material_id": "m-crop",
+                            "source_timerange": {"start": 10_000_000, "duration": 4_000_000},
+                            "target_timerange": {"start": 0, "duration": 2_000_000},
+                            "speed": 2.0,
+                            "extra_material_refs": ["sp-2x"],
+                            "clip": {"scale": {"x": 0.75, "y": 0.75}, "transform": {"x": 0.0, "y": 0.0}},
+                            "common_keyframes": [
+                                {
+                                    "property_type": "KFTypeScaleX",
+                                    "keyframe_list": [
+                                        {"time_offset": 10_000_000, "values": [0.75]},
+                                        {"time_offset": 14_000_000, "values": [1.0]},
+                                    ],
+                                }
+                            ],
+                        },
+                        {
+                            "id": "s-black",
+                            "material_id": "m-black",
+                            "source_timerange": {"start": 0, "duration": 1_000_000},
+                            "target_timerange": {"start": 2_000_000, "duration": 1_000_000},
+                        },
+                    ],
+                }
+            ],
+        }
+        tl = parse_draft_to_timeline(raw, probe_media=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            out_aaf = Path(tmp) / "full.aaf"
+            export_aaf(tl, out_aaf)
+            with aaf2.open(str(out_aaf), "r") as af:
+                # Offline clips must have unique OFFLINE_* / OFFLINE_MATTE_* tape names
+                tape_names = [m.name for m in af.content.sourcemobs() if str(m.descriptor.__class__.__name__) == "ImportDescriptor"]
+                self.assertTrue(any(n.startswith("OFFLINE_MATTE_") for n in tape_names))
+                self.assertTrue(any(n.startswith("OFFLINE_") and "MATTE" not in n for n in tape_names))
+
+                comp = list(af.content.toplevel())[0]
+                vslot = next(s for s in comp.slots if s.media_kind == "Picture")
+                op_names = []
+                scale_kf_times = []
+                tw_inner_len = None
+                tw_outer_len = None
+                tw_speed_ratio = None
+
+                def walk(node):
+                    nonlocal tw_inner_len, tw_outer_len, tw_speed_ratio
+                    if hasattr(node, "operation"):
+                        op_name = node.operation.name
+                        op_names.append(op_name)
+                        if op_name == "Motion Control":
+                            tw_outer_len = node.length
+                            tw_inner_len = node.segments[0].length
+                            for p in node.parameters:
+                                if p.name == "SpeedRatio":
+                                    tw_speed_ratio = float(p.value)
+                        if op_name == "Video Scale":
+                            for p in node.parameters:
+                                if p.name == "ScaleX" and "PointList" in p:
+                                    scale_kf_times.extend(float(pt.time) for pt in p["PointList"])
+                        for seg in node.segments:
+                            walk(seg)
+
+                walk(vslot.segment.components[0])
+                self.assertIn("Video Crop", op_names)
+                self.assertIn("Video Scale", op_names)
+                self.assertIn("Motion Control", op_names)
+                # SMPTE/Resolve AAF Motion Control: outer=48f (2s), inner=96f (4s source span), SpeedRatio = 48/96 = 0.5 (2.0x playback)
+                self.assertEqual(tw_outer_len, 48)
+                self.assertEqual(tw_inner_len, 96)
+                self.assertAlmostEqual(tw_speed_ratio, 0.5, places=3)
+                # Keyframes at source_start (10s) and source_end (14s) normalize to [0.0, 1.0]
+                self.assertEqual(len(scale_kf_times), 2)
+                self.assertAlmostEqual(scale_kf_times[0], 0.0, places=3)
+                self.assertAlmostEqual(scale_kf_times[1], 1.0, places=3)
+
+    def test_effects_markers_fade_anims_splitscreen_and_curve_speed(self) -> None:
+        from capcut2davinci.importers.fcp7_xml_import import import_fcp7_xml
+
+        raw = {
+            "id": "V043-FEATURES",
+            "name": "V043Test",
+            "fps": 24.0,
+            "duration": 6_000_000,
+            "canvas_config": {"width": 1440, "height": 1080},
+            "materials": {
+                "videos": [
+                    {
+                        "id": "v1",
+                        "type": "video",
+                        "path": "/media/right_panel.mov",
+                        "material_name": "right_panel.mov",
+                        "duration": 10_000_000,
+                        "width": 1920,
+                        "height": 1080,
+                        "crop": {
+                            "upper_left_x": 0.2917,
+                            "upper_right_x": 0.6869,
+                            "upper_left_y": 0.0596,
+                            "lower_left_y": 0.9951,
+                        },
+                    },
+                    {
+                        "id": "v2",
+                        "type": "video",
+                        "path": "/media/fade_curve.mov",
+                        "material_name": "fade_curve.mov",
+                        "duration": 10_000_000,
+                        "width": 1920,
+                        "height": 1080,
+                    },
+                ],
+                "speeds": [
+                    {
+                        "id": "sp-curve",
+                        "type": "speed",
+                        "speed": 0.7044,
+                        "curve_speed": {
+                            "name": "自定义",
+                            "speed_points": [
+                                {"x": 0.0, "y": 1.0},
+                                {"x": 0.5, "y": 1.0},
+                                {"x": 0.83, "y": 0.385},
+                                {"x": 1.0, "y": 0.385},
+                            ],
+                        },
+                    }
+                ],
+                "material_animations": [
+                    {
+                        "id": "anim-1",
+                        "type": "sticker_animation",
+                        "animations": [
+                            {"type": "in", "name": "渐显", "duration": 500_000},
+                            {"type": "in", "name": "向上露出", "duration": 1_000_000},
+                        ],
+                    }
+                ],
+                "video_effects": [
+                    {"id": "ef-1", "name": "动感模糊", "type": "video_effect"},
+                    {"id": "ef-2", "name": "抽帧拖影", "type": "video_effect"},
+                ],
+                "transitions": [
+                    {"id": "tr-w", "name": "泛白", "duration": 500_000},
+                ],
+            },
+            "tracks": [
+                {
+                    "id": "vt1",
+                    "type": "video",
+                    "segments": [
+                        {
+                            "id": "s1",
+                            "material_id": "v1",
+                            "source_timerange": {"start": 1_000_000, "duration": 2_000_000},
+                            "target_timerange": {"start": 0, "duration": 2_000_000},
+                            "clip": {"scale": {"x": 0.6036, "y": 0.6080}, "transform": {"x": 0.7217, "y": 0.0}},
+                            "extra_material_refs": ["tr-w"],
+                        },
+                        {
+                            "id": "s2",
+                            "material_id": "v2",
+                            "source_timerange": {"start": 2_000_000, "duration": 2_166_667},
+                            "target_timerange": {"start": 2_000_000, "duration": 3_083_333},
+                            "speed": 0.7044,
+                            "extra_material_refs": ["sp-curve", "anim-1"],
+                        },
+                    ],
+                },
+                {
+                    "id": "et1",
+                    "type": "effect",
+                    "segments": [
+                        {"id": "es1", "material_id": "ef-1", "target_timerange": {"start": 1_000_000, "duration": 2_000_000}}
+                    ],
+                },
+                {
+                    "id": "et2",
+                    "type": "effect",
+                    "segments": [
+                        {"id": "es2", "material_id": "ef-2", "target_timerange": {"start": 1_000_000, "duration": 2_000_000}}
+                    ],
+                },
+            ],
+        }
+
+        tl = parse_draft_to_timeline(raw, probe_media=False)
+        # Simultaneous effects merged into one marker; unmapped animation marked
+        marker_names = [m.name for m in tl.markers]
+        self.assertTrue(any("动感模糊" in n and "抽帧拖影" in n for n in marker_names))
+        self.assertTrue(any("向上露出" in n for n in marker_names))
+        # 渐显 converted to 2 alpha keyframes (0.0 -> 1.0)
+        s2_kfs = tl.tracks[0].segments[1].keyframes.alpha
+        self.assertEqual(len(s2_kfs), 2)
+        self.assertAlmostEqual(s2_kfs[0].value, 0.0, places=3)
+        self.assertAlmostEqual(s2_kfs[1].value, 1.0, places=3)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_xml = Path(tmp) / "v043.xml"
+            export_fcp7_xml(tl, out_xml)
+            root = ET.parse(out_xml).getroot()
+            vclips = root.findall("sequence/media/video/track/clipitem")
+            # Clip 1: 16:9 in 4:3 cropped right panel uses fitted_h vert (~ -0.0237, NOT -0.0176) and scale_y alignment
+            vert1 = float(vclips[0].findtext("filter/effect[effectid='basic']/parameter[parameterid='center']/value/vert"))
+            self.assertAlmostEqual(vert1, -0.02369, places=3)
+            scale1 = float(vclips[0].findtext("filter/effect[effectid='basic']/parameter[parameterid='scale']/value"))
+            self.assertGreater(scale1, 86.4)
+            # Transition '泛白' -> white Dip to Color Dissolve
+            dip_r = root.findtext("sequence/media/video/track/transitionitem/effect/parameter[parameterid='dipcolor']/value/red")
+            self.assertEqual(dip_r, "255")
+            # Clip 2: variablespeed=1 + graphdict keyframes + opacity fade-in keyframes
+            vs = vclips[1].findtext("filter/effect[effectid='timeremap']/parameter[parameterid='variablespeed']/value")
+            self.assertEqual(vs, "1")
+            g_kfs = vclips[1].findall("filter/effect[effectid='timeremap']/parameter[parameterid='graphdict']/keyframe")
+            self.assertGreaterEqual(len(g_kfs), 5)
+            op_kfs = vclips[1].findall("filter/effect[effectid='opacity']/parameter[parameterid='opacity']/keyframe")
+            self.assertEqual(len(op_kfs), 2)
+            # Round-trip XML importer recovers exact source span for variable speed clip
+            rt = import_fcp7_xml(out_xml, probe_media=False)
+            self.assertEqual(rt.clips[1].source_in_frame, 48)
+            self.assertEqual(rt.clips[1].source_out_frame, 100)
 
     def test_encrypted_error_without_flag(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

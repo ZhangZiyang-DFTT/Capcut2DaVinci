@@ -195,6 +195,7 @@ def _cmd_preview_relink(args: argparse.Namespace) -> int:
             probe_media=not args.no_probe,
             relink_dirs=args.relink_dir or (),
             preserve_audio=not args.no_preserve_audio,
+            exclude_names=args.exclude or (),
         )
     except Exception as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
@@ -217,6 +218,7 @@ def _cmd_relink_xml(args: argparse.Namespace) -> int:
             preserve_audio=not args.no_preserve_audio,
             copy_media=not bool(args.no_copy_media),
             relink_mode=args.mode,
+            exclude_names=args.exclude or (),
         )
     except Exception as exc:
         if args.json_result:
@@ -292,6 +294,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_prev.add_argument("--no-probe", action="store_true", help="Skip ffprobe media inspection")
     p_prev.add_argument("--relink-dir", action="append", default=[], help="Directory to search for moved graded media files")
     p_prev.add_argument("--no-preserve-audio", action="store_true", help="Do not split original audio when graded clip is silent")
+    p_prev.add_argument("--exclude", action="append", default=[], help="Exclude clips whose name or path contains this substring (repeatable)")
     p_prev.set_defaults(func=_cmd_preview_relink)
 
     p_rel = sub.add_parser("relink-xml", help="Clone a Jianying draft and replace video clips from a graded FCP7 XML.")
@@ -302,6 +305,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rel.add_argument("--timeline", help="Specific timeline ID or name")
     p_rel.add_argument("--no-probe", action="store_true", help="Skip ffprobe media inspection")
     p_rel.add_argument("--relink-dir", action="append", default=[], help="Directory to search for moved graded media files")
+    p_rel.add_argument("--exclude", action="append", default=[], help="Exclude clips whose name or path contains this substring (repeatable)")
     p_rel.add_argument(
         "--mode",
         choices=["stack", "replace"],

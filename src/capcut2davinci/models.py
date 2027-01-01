@@ -43,6 +43,19 @@ class ClipTransform:
     alpha: float = 1.0  # 0.0 .. 1.0
     flip_h: bool = False
     flip_v: bool = False
+    crop_left: float = 0.0  # 0.0 .. 1.0 fraction cropped from left edge
+    crop_right: float = 0.0  # 0.0 .. 1.0 fraction cropped from right edge
+    crop_top: float = 0.0  # 0.0 .. 1.0 fraction cropped from top edge
+    crop_bottom: float = 0.0  # 0.0 .. 1.0 fraction cropped from bottom edge
+    composite_mode: str = ""  # Optional FCP7 compositemode (e.g. "screen" for black chroma key)
+
+    def has_crop(self) -> bool:
+        return (
+            self.crop_left > 1e-4
+            or self.crop_right > 1e-4
+            or self.crop_top > 1e-4
+            or self.crop_bottom > 1e-4
+        )
 
     def is_identity(self) -> bool:
         return (
@@ -54,6 +67,7 @@ class ClipTransform:
             and abs(self.alpha - 1.0) < 1e-6
             and not self.flip_h
             and not self.flip_v
+            and not self.has_crop()
         )
 
 

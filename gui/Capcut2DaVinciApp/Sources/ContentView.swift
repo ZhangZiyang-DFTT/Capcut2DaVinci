@@ -216,8 +216,19 @@ struct ContentView: View {
                         subtitleInspectorCard(sub)
                     }
 
-                    if !tl.warnings.isEmpty {
-                        warningsCard(tl.warnings)
+                    let missingMedia = tl.media.values
+                        .filter { !$0.exists }
+                        .sorted { lhs, rhs in
+                            if lhs.type != rhs.type { return lhs.type < rhs.type }
+                            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+                        }
+                    if !missingMedia.isEmpty {
+                        MissingMediaTableCard(missingMedia: missingMedia, vm: vm)
+                    }
+
+                    let otherNotices = humanReadableNotices(from: tl.warnings)
+                    if !otherNotices.isEmpty {
+                        noticesCard(otherNotices)
                     }
 
                     exportCard(inspect: inspect, timeline: tl)
@@ -439,20 +450,46 @@ struct ContentView: View {
         )
     }
 
-    private func warningsCard(_ warnings: [String]) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Label("注意事项", systemImage: "exclamationmark.triangle.fill")
-                .font(.subheadline.bold())
-                .foregroundStyle(.orange)
-            ForEach(warnings, id: \.self) { w in
-                Text("• \(w)")
+    private func humanReadableNotices(from warnings: [String]) -> [String] {
+        warnings.compactMap { raw in
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("Media file not found on disk") {
+                return nil
+            }
+            if trimmed.hasPrefix("Unsupported track type '"), trimmed.hasSuffix("' skipped.") {
+                let inner = trimmed
+                    .replacingOccurrences(of: "Unsupported track type '", with: "")
+                    .replacingOccurrences(of: "' skipped.", with: "")
+                return "已跳过暂不支持的轨道类型：\(inner)"
+            }
+            return trimmed
+        }
+    }
+
+    private func noticesCard(_ notices: [String]) -> some View {
+        let isInfoOnly = notices.allSatisfy { $0.hasPrefix("已自动展开") }
+        let accent: Color = isInfoOnly ? .blue : .orange
+        return VStack(alignment: .leading, spacing: 6) {
+            Label(
+                isInfoOnly ? "解析提示" : "注意事项",
+                systemImage: isInfoOnly ? "info.circle.fill" : "exclamationmark.triangle.fill"
+            )
+            .font(.subheadline.bold())
+            .foregroundStyle(accent)
+            ForEach(notices, id: \.self) { notice in
+                Text("• \(notice)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
             }
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+        .background(accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(accent.opacity(0.20), lineWidth: 1)
+        )
     }
 
     private func exportCard(inspect: InspectResponse, timeline: TimelineModel) -> some View {
@@ -793,5 +830,244 @@ struct ContentView: View {
             }
         }
         return false
+    }
+}
+
+private struct MissingMediaTableCard: View {
+    let missingMedia: [MediaModel]
+    @ObservedObject var vm: AppViewModel
+
+    private var videoCount: Int { missingMedia.filter { $0.type == "video" }.count }
+    private var audioCount: Int { missingMedia.filter { $0.type == "audio" }.count }
+    private var photoCount: Int { missingMedia.filter { $0.type != "video" && $0.type != "audio" }.count }
+
+    private var activeTypeKindsCount: Int {
+        [videoCount > 0, audioCount > 0, photoCount > 0].filter { $0 }.count
+    }
+
+    private var filteredMedia: [MediaModel] {
+        switch vm.missingMediaTypeFilter {
+        case "video":
+            return missingMedia.filter { $0.type == "video" }
+        case "audio":
+            return missingMedia.filter { $0.type == "audio" }
+        case "photo":
+            return missingMedia.filter { $0.type != "video" && $0.type != "audio" }
+        default:
+            return missingMedia
+        }
+    }
+
+    private var breakdownSummary: String {
+        var parts: [String] = []
+        if videoCount > 0 { parts.append("视频 \(videoCount)") }
+        if audioCount > 0 { parts.append("音频 \(audioCount)") }
+        if photoCount > 0 { parts.append("图片 \(photoCount)") }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Label("缺失媒体", systemImage: "exclamationmark.triangle.fill")
+                    .font(.subheadline.bold())
+                    .foregroundStyle(.orange)
+
+                Text("\(missingMedia.count) 项")
+                    .font(.caption.weight(.semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Color.orange.opacity(0.14), in: Capsule())
+
+                if !breakdownSummary.isEmpty {
+                    Text(breakdownSummary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                Button {
+                    vm.chooseRelinkFolder()
+                } label: {
+                    Label("重链接目录...", systemImage: "link.badge.plus")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("指定本地素材/代理目录以自动重新链接缺失媒体")
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        vm.missingMediaExpanded.toggle()
+                    }
+                } label: {
+                    Image(systemName: vm.missingMediaExpanded ? "chevron.up" : "chevron.down")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.borderless)
+                .help(vm.missingMediaExpanded ? "收起缺失媒体列表" : "展开缺失媒体列表")
+            }
+
+            if vm.missingMediaExpanded {
+                if activeTypeKindsCount > 1 {
+                    HStack(spacing: 6) {
+                        filterPill("全部 (\(missingMedia.count))", tag: "all")
+                        if videoCount > 0 { filterPill("视频 (\(videoCount))", tag: "video") }
+                        if audioCount > 0 { filterPill("音频 (\(audioCount))", tag: "audio") }
+                        if photoCount > 0 { filterPill("图片 (\(photoCount))", tag: "photo") }
+                        Spacer()
+                    }
+                }
+
+                VStack(spacing: 0) {
+                    HStack(spacing: 10) {
+                        Text("类型")
+                            .frame(width: 58, alignment: .leading)
+                        Text("素材名")
+                            .frame(width: 190, alignment: .leading)
+                        Text("原工程路径")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text("")
+                            .frame(width: 24)
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.primary.opacity(0.05))
+
+                    Divider()
+
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(Array(filteredMedia.enumerated()), id: \.offset) { idx, item in
+                                missingMediaRow(item: item, index: idx, isLast: idx == filteredMedia.count - 1)
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 240)
+                }
+                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .strokeBorder(Color.primary.opacity(0.09), lineWidth: 1)
+                )
+
+                Text("导出 XML 时上述缺失素材将标记为离线；点击右上角「重链接目录…」指定素材盘即可自动重新链接并探测真实时码。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(Color.orange.opacity(0.22), lineWidth: 1)
+        )
+    }
+
+    private func missingMediaRow(item: MediaModel, index: Int, isLast: Bool) -> some View {
+        let rowKey = "\(item.type)|\(item.name)|\(item.path)"
+        let displayName = item.name.isEmpty ? "未命名素材" : item.name
+        let hasPath = !item.path.isEmpty
+        let displayPath = hasPath ? item.path : "（草稿未记录本地路径）"
+        let isCopied = (vm.copiedMissingMediaKey == rowKey)
+
+        return VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                mediaTypeBadge(item.type)
+                    .frame(width: 58, alignment: .leading)
+
+                Text(displayName)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(width: 190, alignment: .leading)
+                    .help(displayName)
+
+                Text(displayPath)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(hasPath ? Color.secondary : Color.gray.opacity(0.6))
+                    .lineLimit(1)
+                    .truncationMode(.head)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+                    .help(displayPath)
+
+                if hasPath {
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(item.path, forType: .string)
+                        vm.copiedMissingMediaKey = rowKey
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                            if vm.copiedMissingMediaKey == rowKey {
+                                vm.copiedMissingMediaKey = nil
+                            }
+                        }
+                    } label: {
+                        Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 10))
+                            .foregroundStyle(isCopied ? Color.green : Color.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .frame(width: 24)
+                    .help("复制原路径")
+                } else {
+                    Spacer().frame(width: 24)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(index % 2 == 1 ? Color.primary.opacity(0.025) : Color.clear)
+
+            if !isLast {
+                Divider().opacity(0.5)
+            }
+        }
+    }
+
+    private func filterPill(_ title: String, tag: String) -> some View {
+        let active = (vm.missingMediaTypeFilter == tag)
+        return Button {
+            vm.missingMediaTypeFilter = tag
+        } label: {
+            Text(title)
+                .font(.caption2.weight(active ? .semibold : .regular))
+                .foregroundStyle(active ? Color.orange : Color.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(
+                    active ? Color.orange.opacity(0.16) : Color.primary.opacity(0.04),
+                    in: Capsule()
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func mediaTypeBadge(_ type: String) -> some View {
+        let (label, icon, color): (String, String, Color) = {
+            switch type {
+            case "video": return ("视频", "film", .blue)
+            case "audio": return ("音频", "waveform", .green)
+            default: return ("图片", "photo", .purple)
+            }
+        }()
+        return HStack(spacing: 3) {
+            Image(systemName: icon)
+                .font(.system(size: 9))
+            Text(label)
+                .font(.system(size: 10, weight: .medium))
+        }
+        .foregroundStyle(color)
+        .padding(.horizontal, 5)
+        .padding(.vertical, 2)
+        .background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
     }
 }

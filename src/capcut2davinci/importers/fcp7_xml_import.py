@@ -66,6 +66,7 @@ class XmlVideoClip:
     has_transition_after: bool = False
     speed_ratio: float = 1.0
     reverse: bool = False
+    media_timecode_frame: int = 0
 
 
 @dataclass
@@ -127,6 +128,17 @@ def _frames_to_us(frames: int, fps: float) -> int:
     return int(round(frames * 1_000_000.0 / fps))
 
 
+def _parse_tc_to_frames(tc_str: str, fps: float) -> int:
+    if not tc_str or fps <= 0:
+        return 0
+    parts = tc_str.strip().replace(";", ":").split(":")
+    if len(parts) != 4 or not all(p.isdigit() for p in parts):
+        return 0
+    h, m, s, f = (int(p) for p in parts)
+    tb = max(1, int(round(fps)))
+    return ((h * 3600 + m * 60 + s) * tb) + f
+
+
 def _probe_file_ref(
     fref: XmlFileRef,
     probe_cache: MediaProbeCache,
@@ -171,6 +183,11 @@ def _probe_file_ref(
                 nb_frames = v_stream.get("nb_frames")
                 if nb_frames and str(nb_frames).isdigit():
                     fref.duration_frames = int(nb_frames)
+                v_tc = (v_stream.get("tags") or {}).get("timecode") or (fmt.get("tags") or {}).get("timecode") or ""
+                if v_tc:
+                    parsed_tc = _parse_tc_to_frames(str(v_tc), fref.fps or default_fps)
+                    if parsed_tc > 0:
+                        fref.timecode_frame = parsed_tc
             dur_str = (v_stream or fmt).get("duration") or fmt.get("duration")
             if dur_str is not None:
                 try:
@@ -189,9 +206,13 @@ def _probe_file_ref(
         fref.duration_frames = max(1, int(round(fref.duration_us * fref.fps / 1_000_000.0)))
 
 
-def _extract_speed_from_clip(clip_elem: ET.Element) -> Tuple[float, bool]:
+def _extract_speed_from_clip(
+    clip_elem: ET.Element,
+) -> Tuple[float, bool, bool, Optional[List[Tuple[float, float]]]]:
     speed_ratio = 1.0
     reverse = False
+    is_var = False
+    graph_pts: List[Tuple[float, float]] = []
     for eff in clip_elem.findall("filter/effect"):
         eid = (eff.findtext("effectid") or "").strip().lower()
         if eid != "timeremap":
@@ -206,7 +227,36 @@ def _extract_speed_from_clip(clip_elem: ET.Element) -> Tuple[float, bool]:
                     pass
             elif pid == "reverse" and val_text:
                 reverse = val_text.upper() in ("TRUE", "1", "YES")
-    return speed_ratio, reverse
+            elif pid == "variablespeed" and val_text:
+                is_var = val_text.upper() in ("1", "TRUE", "YES")
+            elif pid == "graphdict":
+                for kf in param.findall("keyframe"):
+                    w_txt = (kf.findtext("when") or "").strip()
+                    v_txt = (kf.findtext("value") or "").strip()
+                    if w_txt and v_txt:
+                        try:
+                            graph_pts.append((float(w_txt), float(v_txt)))
+                        except ValueError:
+                            pass
+    if len(graph_pts) >= 2:
+        graph_pts.sort(key=lambda kv: kv[0])
+        return speed_ratio, reverse, is_var, graph_pts
+    return speed_ratio, reverse, is_var, None
+
+
+def _eval_graphdict(pts: List[Tuple[float, float]], when_f: float) -> float:
+    if when_f <= pts[0][0]:
+        return pts[0][1]
+    if when_f >= pts[-1][0]:
+        return pts[-1][1]
+    for i in range(len(pts) - 1):
+        w0, v0 = pts[i]
+        w1, v1 = pts[i + 1]
+        if w0 <= when_f <= w1:
+            if abs(w1 - w0) < 1e-9:
+                return v1
+            return v0 + (v1 - v0) * ((when_f - w0) / (w1 - w0))
+    return pts[-1][1]
 
 
 def _find_sequence(root: ET.Element) -> Optional[ET.Element]:
@@ -254,8 +304,11 @@ def import_fcp7_xml(
     video_tracks = seq.findall("media/video/track")
 
     for t_idx, tr_elem in enumerate(video_tracks):
+        if (tr_elem.findtext("enabled") or "TRUE").strip().upper() == "FALSE":
+            continue
         track_clips: List[XmlVideoClip] = []
         pending_trans_cut: Optional[int] = None
+        pending_trans_start: Optional[int] = None
 
         children = list(tr_elem)
         for child in children:
@@ -276,9 +329,15 @@ def import_fcp7_xml(
                     track_clips[-1].timeline_end_frame = cut_frame
                     track_clips[-1].has_transition_after = True
                 pending_trans_cut = cut_frame
+                pending_trans_start = t_start
                 continue
 
             if child.tag != "clipitem":
+                continue
+
+            if (child.findtext("enabled") or "TRUE").strip().upper() == "FALSE":
+                pending_trans_cut = None
+                pending_trans_start = None
                 continue
 
             clip_id = child.attrib.get("id") or f"vclip-{t_idx + 1}-{len(track_clips) + 1}"
@@ -298,7 +357,12 @@ def import_fcp7_xml(
             if start_f < 0 and pending_trans_cut is not None:
                 start_f = pending_trans_cut
                 has_trans_before = True
+                if pending_trans_start is not None and pending_trans_cut > pending_trans_start:
+                    trans_half_l = pending_trans_cut - pending_trans_start
+                    in_f += trans_half_l
+                    out_f += trans_half_l
             pending_trans_cut = None
+            pending_trans_start = None
 
             file_elem = child.find("file")
             fref: Optional[XmlFileRef] = None
@@ -351,7 +415,33 @@ def import_fcp7_xml(
                     f"Clip '{clip_name}' had absolute timecode in <in>/<out>; normalized by subtracting {fref.timecode_frame} frames."
                 )
 
-            speed_ratio, reverse = _extract_speed_from_clip(child)
+            speed_ratio, reverse, is_var_speed, graph_pts = _extract_speed_from_clip(child)
+            # Convert FCP7 XML <in>/<out> back to true source frames for variable or constant retime
+            src_in_f = max(0, in_f)
+            src_out_f = max(0, out_f)
+            if is_var_speed and graph_pts is not None and out_f > in_f:
+                g_in = _eval_graphdict(graph_pts, float(in_f))
+                g_out = _eval_graphdict(graph_pts, float(out_f))
+                src_in_f = max(0, int(round(min(g_in, g_out))))
+                src_out_f = max(src_in_f + 1, int(round(max(g_in, g_out))))
+                speed_ratio = max(0.01, (src_out_f - src_in_f) / float(out_f - in_f))
+            elif (
+                not is_var_speed
+                and abs(speed_ratio - 1.0) > 1e-2
+                and graph_pts is not None
+                and len(graph_pts) == 4
+                and abs(graph_pts[1][0] - in_f) <= 1.5
+                and abs(graph_pts[2][0] - out_f) <= 1.5
+            ):
+                # Resolve emits exact unquantized handle/out source frames at graphdict[1] and graphdict[2]
+                g_in = graph_pts[1][1]
+                g_out = graph_pts[2][1]
+                src_in_f = max(0, int(round(min(g_in, g_out))))
+                src_out_f = max(src_in_f + 1, int(round(max(g_in, g_out))))
+            elif abs(speed_ratio - 1.0) > 1e-2 and end_f > start_f and abs((out_f - in_f) - (end_f - start_f)) <= 2:
+                src_in_f = max(0, int(round(in_f * speed_ratio)))
+                src_out_f = max(src_in_f + 1, int(round(out_f * speed_ratio)))
+
             clip_obj = XmlVideoClip(
                 clip_id=clip_id,
                 track_index=t_idx,
@@ -369,15 +459,16 @@ def import_fcp7_xml(
                 media_has_audio=fref.has_audio,
                 timeline_start_frame=max(0, start_f),
                 timeline_end_frame=end_f,
-                source_in_frame=max(0, in_f),
-                source_out_frame=max(0, out_f),
+                source_in_frame=src_in_f,
+                source_out_frame=src_out_f,
                 timeline_start_us=_frames_to_us(max(0, start_f), seq_fps),
                 timeline_end_us=_frames_to_us(max(0, end_f), seq_fps) if end_f >= 0 else -1,
-                source_in_us=_frames_to_us(max(0, in_f), clip_fps),
-                source_out_us=_frames_to_us(max(0, out_f), clip_fps),
+                source_in_us=_frames_to_us(src_in_f, clip_fps),
+                source_out_us=_frames_to_us(src_out_f, clip_fps),
                 has_transition_before=has_trans_before,
                 speed_ratio=speed_ratio,
                 reverse=reverse,
+                media_timecode_frame=fref.timecode_frame,
             )
             track_clips.append(clip_obj)
 

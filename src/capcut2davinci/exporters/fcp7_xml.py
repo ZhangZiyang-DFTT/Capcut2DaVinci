@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,6 +16,7 @@ from ..models import (
     AudioFadeIR,
     ClipKeyframes,
     ClipTransform,
+    KeyframePoint,
     MarkerIR,
     MediaAsset,
     SegmentIR,
@@ -65,7 +67,7 @@ def _map_transition(trans: TransitionIR) -> Tuple[str, str, bool, Optional[Tuple
 
     if any(k in nl for k in ("闪黑", "黑场", "dip to black", "fade to black")):
         return "Dip to Color Dissolve", "Dip to Color Dissolve", True, (0, 0, 0)
-    if any(k in nl for k in ("闪白", "白场", "dip to white", "fade to white")):
+    if any(k in nl for k in ("闪白", "白场", "白闪", "光闪", "炫光", "泛白", "dip to white", "fade to white")):
         return "Dip to Color Dissolve", "Dip to Color Dissolve", True, (255, 255, 255)
     if any(k in nl for k in ("叠化", "溶解", "混合", "cross dissolve", "dissolve", "mix")):
         return "Cross Dissolve", "Cross Dissolve", True, None
@@ -103,8 +105,9 @@ def _quantize_segment(
         end_f = start_f + 1
     dur_f = end_f - start_f
 
-    in_f = max(0, us_to_frames(seg.source_start_us, fps))
+    src_in_f = max(0, us_to_frames(seg.source_start_us, fps))
     if seg.speed.is_normal():
+        in_f = src_in_f
         out_f = in_f + dur_f
         if asset.duration_frames > 0 and out_f > asset.duration_frames and asset.media_type != "photo":
             if asset.duration_frames >= dur_f:
@@ -112,11 +115,17 @@ def _quantize_segment(
                 in_f = max(0, out_f - dur_f)
             else:
                 out_f = asset.duration_frames
+    elif seg.speed.is_curve and len(seg.speed.curve_points) >= 2 and not seg.speed.reverse:
+        # FCP7 XML variable-speed (variablespeed=1 + graphdict) maps [in_f..in_f+dur_f]
+        # onto [src_in_f..src_in_f+src_dur_f] via graphdict keyframes.
+        in_f = src_in_f
+        out_f = in_f + dur_f
     else:
-        src_dur_f = max(1, us_to_frames(seg.source_duration_us, fps))
-        out_f = in_f + src_dur_f
-        if asset.duration_frames > 0 and out_f > asset.duration_frames and asset.media_type != "photo":
-            out_f = asset.duration_frames
+        # FCP7 XML constant-speed (timeremap) uses post-retime frames for <in>/<out>
+        # so that (out - in) == (end - start) and Resolve computes source_in = in * speed.
+        spd = max(0.01, abs(seg.speed.speed))
+        in_f = max(0, int(round(src_in_f / spd)))
+        out_f = in_f + dur_f
 
     return _QuantizedClip(
         seg=seg,
@@ -168,6 +177,11 @@ def _emit_file_element(
     if asset.reel_name:
         reel_elem = SubElement(tc_elem, "reel")
         _add_text(reel_elem, "name", asset.reel_name)
+    elif not asset.exists:
+        # Assign a unique synthetic reel for offline media so Resolve never falsely
+        # conforms an offline clip onto an unrelated 00:00:00:00 clip in the Media Pool.
+        reel_elem = SubElement(tc_elem, "reel")
+        _add_text(reel_elem, "name", f"OFFLINE_{file_id}")
 
     media = SubElement(file_elem, "media")
     if asset.has_video:
@@ -205,29 +219,228 @@ def _add_param(
         _add_text(p, "valuemin", vmin)
     if vmax is not None:
         _add_text(p, "valuemax", vmax)
+    if value is not None:
+        _add_text(p, "value", value)
     if keyframes:
         for frame_when, kf_val in keyframes:
             kf = SubElement(p, "keyframe")
             _add_text(kf, "when", str(frame_when))
             _add_text(kf, "value", kf_val)
-    elif value is not None:
-        _add_text(p, "value", value)
     return p
+
+
+def _kf_when_frame(time_offset_us: int, seg: SegmentIR, fps: float) -> int:
+    """Convert Jianying keyframe time_offset (source-clip coordinates) to FCP7 <when> frame."""
+    src_f = us_to_frames(time_offset_us, fps)
+    if not seg.speed.is_normal():
+        spd = max(0.01, abs(seg.speed.speed))
+        return max(0, int(round(src_f / spd)))
+    return max(0, src_f)
+
+
+def _fitted_pos_scales(
+    asset: MediaAsset,
+    canvas_w: int,
+    canvas_h: int,
+) -> Tuple[float, float]:
+    """Return (canvas_w / fitted_w, canvas_h / fitted_h) to convert canvas-normalized
+    position offsets into Resolve FCP7 XML <center> units (which Resolve evaluates in
+    the clip's fitted frame dimensions, e.g. 1440x810 for 16:9 media in a 4:3 timeline).
+    """
+    sw = float(asset.width or canvas_w or 1920)
+    sh = float(asset.height or canvas_h or 1080)
+    if sw <= 0 or sh <= 0 or canvas_w <= 0 or canvas_h <= 0:
+        return 1.0, 1.0
+    fit_orig = min(canvas_w / sw, canvas_h / sh)
+    fitted_w = max(1.0, sw * fit_orig)
+    fitted_h = max(1.0, sh * fit_orig)
+    return float(canvas_w) / fitted_w, float(canvas_h) / fitted_h
+
+
+def _crop_scale_and_offset(
+    t: ClipTransform,
+    asset: MediaAsset,
+    canvas_w: int,
+    canvas_h: int,
+) -> Tuple[float, float, float]:
+    """Compute (scale_boost, center_dx_per_scale, center_dy_per_scale) to reconcile
+    Jianying's crop-then-fit-and-recenter model with DaVinci Resolve's fit-then-crop model.
+
+    Because Resolve evaluates FCP7 XML <center> offsets in the clip's fitted-frame space
+    (fitted_w, fitted_h) — the exact same space as <crop> — the recentering shift per unit
+    scale is directly -(crop_left - crop_right) / 2 and -(crop_top - crop_bottom) / 2.
+    """
+    if not t.has_crop():
+        return 1.0, 0.0, 0.0
+    sw = float(asset.width or canvas_w or 1920)
+    sh = float(asset.height or canvas_h or 1080)
+    cw_frac = max(0.01, 1.0 - t.crop_left - t.crop_right)
+    ch_frac = max(0.01, 1.0 - t.crop_top - t.crop_bottom)
+    fit_orig = min(canvas_w / sw, canvas_h / sh)
+    fit_crop = min(canvas_w / (sw * cw_frac), canvas_h / (sh * ch_frac))
+    boost = (fit_crop / fit_orig) if fit_orig > 0 else 1.0
+    dx_per_scale = -((t.crop_left - t.crop_right) * 0.5)
+    dy_per_scale = -((t.crop_top - t.crop_bottom) * 0.5)
+    return boost, dx_per_scale, dy_per_scale
+
+
+def _curve_speed_graphdict(
+    speed_points: List[Tuple[float, float]],
+    when_start: int,
+    tl_dur_f: int,
+    src_start_f: int,
+    src_dur_f: int,
+) -> List[Tuple[int, float]]:
+    """Integrate Jianying piecewise-linear curve_speed speed_points [(x_src, speed_y)]
+    into monotonic FCP7 XML <graphdict> keyframes [(when_frame, source_frame)].
+    """
+    pts = sorted((max(0.0, min(1.0, float(x))), max(0.05, float(y))) for x, y in speed_points)
+    if not pts:
+        return [(when_start, float(src_start_f)), (when_start + tl_dur_f, float(src_start_f + src_dur_f))]
+    if pts[0][0] > 1e-6:
+        pts.insert(0, (0.0, pts[0][1]))
+    if pts[-1][0] < 1.0 - 1e-6:
+        pts.append((1.0, pts[-1][1]))
+
+    # Build refined sample abscissas along x in [0, 1] (include all knots + subdivisions on ramps)
+    xs: List[float] = [0.0]
+    for i in range(len(pts) - 1):
+        x0, y0 = pts[i]
+        x1, y1 = pts[i + 1]
+        if x1 <= x0 + 1e-7:
+            continue
+        sub = 4 if abs(y1 - y0) > 1e-3 else 1
+        for k in range(1, sub + 1):
+            xs.append(x0 + (x1 - x0) * (k / sub))
+
+    def _eval_y(x: float) -> float:
+        for i in range(len(pts) - 1):
+            x0, y0 = pts[i]
+            x1, y1 = pts[i + 1]
+            if x0 <= x <= x1 + 1e-9:
+                if x1 <= x0 + 1e-9:
+                    return y1
+                return y0 + (y1 - y0) * ((x - x0) / (x1 - x0))
+        return pts[-1][1]
+
+    # Analytic integral of dt = dx / y(x) on each linear sub-segment
+    cum_t: List[float] = [0.0]
+    for i in range(len(xs) - 1):
+        x0, x1 = xs[i], xs[i + 1]
+        y0, y1 = max(0.05, _eval_y(x0)), max(0.05, _eval_y(x1))
+        dx = x1 - x0
+        if abs(y1 - y0) < 1e-6:
+            dt = dx / y0
+        else:
+            dt = dx * math.log(y1 / y0) / (y1 - y0)
+        cum_t.append(cum_t[-1] + max(1e-9, dt))
+
+    total_t = max(1e-9, cum_t[-1])
+    raw_kfs: List[Tuple[int, float]] = []
+    for x, t_val in zip(xs, cum_t):
+        w_f = when_start + int(round((t_val / total_t) * tl_dur_f))
+        s_f = src_start_f + x * src_dur_f
+        raw_kfs.append((w_f, s_f))
+
+    # Deduplicate same integer <when> frames while keeping exact start/end endpoints
+    raw_kfs[0] = (when_start, float(src_start_f))
+    raw_kfs[-1] = (when_start + tl_dur_f, float(src_start_f + src_dur_f))
+    dedup: List[Tuple[int, float]] = []
+    for w_f, s_f in raw_kfs:
+        if dedup and dedup[-1][0] == w_f:
+            dedup[-1] = (w_f, s_f)
+        else:
+            dedup.append((w_f, s_f))
+    return dedup
 
 
 def _emit_video_filters(
     clip_elem: Element,
     qclip: _QuantizedClip,
     fps: float,
+    canvas_w: int = 1920,
+    canvas_h: int = 1080,
+    *,
+    is_generator: bool = False,
 ) -> None:
     seg = qclip.seg
     t: ClipTransform = seg.transform
     kfs: ClipKeyframes = seg.keyframes
 
-    has_scale = abs(t.scale_x - 1.0) > 1e-4 or abs(t.scale_y - 1.0) > 1e-4 or bool(kfs.scale_x)
-    has_pos = abs(t.pos_x) > 1e-4 or abs(t.pos_y) > 1e-4 or bool(kfs.pos_x) or bool(kfs.pos_y)
+    # FCP7 Basic Motion only supports single-axis uniform scale in DaVinci Resolve.
+    # For horizontally cropped split-screen panels with a slight non-uniform height boost
+    # (uniform_scale=False, 1.001 < scale_y/scale_x <= 1.08), drive uniform scale from
+    # scale_y (aligning top/bottom edges to 0px) and tighten horizontal crop symmetrically
+    # so visible panel width & vertical split-screen seams remain exact.
+    use_scale_y_align = (
+        t.has_crop()
+        and (t.crop_left + t.crop_right) > 0.05
+        and t.scale_x > 1e-4
+        and 1.001 < (t.scale_y / t.scale_x) <= 1.08
+    )
+    eff_crop_left = t.crop_left
+    eff_crop_right = t.crop_right
+    if use_scale_y_align:
+        ratio_xy = t.scale_x / t.scale_y
+        cw_orig = max(0.01, 1.0 - t.crop_left - t.crop_right)
+        pad = cw_orig * (1.0 - ratio_xy) * 0.5
+        eff_crop_left = min(0.49, t.crop_left + pad)
+        eff_crop_right = min(0.49, t.crop_right + pad)
+
+    t_for_crop = ClipTransform(
+        scale_x=t.scale_y if use_scale_y_align else t.scale_x,
+        scale_y=t.scale_y,
+        pos_x=t.pos_x,
+        pos_y=t.pos_y,
+        rotation=t.rotation,
+        alpha=t.alpha,
+        flip_h=t.flip_h,
+        flip_v=t.flip_v,
+        crop_left=eff_crop_left,
+        crop_right=eff_crop_right,
+        crop_top=t.crop_top,
+        crop_bottom=t.crop_bottom,
+        composite_mode=t.composite_mode,
+    )
+    # Note: crop_boost is computed from the ORIGINAL Jianying crop box (since Jianying
+    # scales relative to the original crop's fit, while our tiny L/R tightening only trims
+    # the extra 0.7% width caused by driving uniform scale from scale_y).
+    crop_boost, _, _ = _crop_scale_and_offset(t, qclip.asset, canvas_w, canvas_h)
+    _, crop_dx_per_scale, crop_dy_per_scale = _crop_scale_and_offset(t_for_crop, qclip.asset, canvas_w, canvas_h)
+    pos_scale_x, pos_scale_y = (1.0, 1.0) if is_generator else _fitted_pos_scales(qclip.asset, canvas_w, canvas_h)
+
+    if use_scale_y_align:
+        if kfs.scale_y:
+            scale_kfs_eff = kfs.scale_y
+        elif kfs.scale_x:
+            sy_over_sx = t.scale_y / t.scale_x
+            scale_kfs_eff = [KeyframePoint(p.time_offset_us, p.value * sy_over_sx) for p in kfs.scale_x]
+        else:
+            scale_kfs_eff = []
+        base_scale_eff = t.scale_y
+    else:
+        scale_kfs_eff = kfs.scale_x
+        base_scale_eff = t.scale_x
+
+    has_scale = (
+        abs(base_scale_eff * crop_boost - 1.0) > 1e-4
+        or abs(t.scale_y * crop_boost - 1.0) > 1e-4
+        or bool(scale_kfs_eff)
+    )
+    has_pos = (
+        abs(t.pos_x) > 1e-4
+        or abs(t.pos_y) > 1e-4
+        or abs(crop_dx_per_scale) > 1e-5
+        or abs(crop_dy_per_scale) > 1e-5
+        or bool(kfs.pos_x)
+        or bool(kfs.pos_y)
+    )
     has_rot = abs(t.rotation) > 1e-4 or bool(kfs.rotation)
+    has_crop = t.has_crop()
     has_alpha = abs(t.alpha - 1.0) > 1e-4 or bool(kfs.alpha)
+
+    if t.composite_mode:
+        _add_text(clip_elem, "compositemode", t.composite_mode)
 
     if has_scale or has_pos or has_rot:
         filt = SubElement(clip_elem, "filter")
@@ -242,10 +455,10 @@ def _emit_video_filters(
         _add_text(eff, "mediatype", "video")
 
         if has_scale:
-            scale_pct, _ = jianying_scale_to_fcp7_percent(t.scale_x, t.scale_y)
+            scale_pct, _ = jianying_scale_to_fcp7_percent(base_scale_eff * crop_boost, t.scale_y * crop_boost)
             kf_list = (
-                [(qclip.in_frame + us_to_frames(p.time_offset_us, fps), f"{p.value * 100.0:.4f}") for p in kfs.scale_x]
-                if kfs.scale_x
+                [(_kf_when_frame(p.time_offset_us, seg, fps), f"{p.value * crop_boost * 100.0:.4f}") for p in scale_kfs_eff]
+                if scale_kfs_eff
                 else None
             )
             _add_param(
@@ -260,7 +473,7 @@ def _emit_video_filters(
 
         if has_rot:
             kf_list = (
-                [(qclip.in_frame + us_to_frames(p.time_offset_us, fps), f"{p.value:.4f}") for p in kfs.rotation]
+                [(_kf_when_frame(p.time_offset_us, seg, fps), f"{p.value:.4f}") for p in kfs.rotation]
                 if kfs.rotation
                 else None
             )
@@ -276,27 +489,43 @@ def _emit_video_filters(
 
         if has_pos:
             if kfs.pos_x or kfs.pos_y:
-                # Merge x and y keyframe timestamps
-                times = sorted({p.time_offset_us for p in kfs.pos_x} | {p.time_offset_us for p in kfs.pos_y})
+                # Merge x, y (and scale if cropped) keyframe timestamps
+                times_set = {p.time_offset_us for p in kfs.pos_x} | {p.time_offset_us for p in kfs.pos_y}
+                if abs(crop_dx_per_scale) > 1e-5 or abs(crop_dy_per_scale) > 1e-5:
+                    times_set |= {p.time_offset_us for p in scale_kfs_eff}
+                times = sorted(times_set)
                 px_map = {p.time_offset_us: p.value for p in kfs.pos_x}
                 py_map = {p.time_offset_us: p.value for p in kfs.pos_y}
+                s_map = {p.time_offset_us: p.value for p in scale_kfs_eff}
                 p = SubElement(eff, "parameter", authoringApp="PremierePro")
                 _add_text(p, "parameterid", "center")
                 _add_text(p, "name", "Center")
-                cur_x, cur_y = t.pos_x, t.pos_y
+                cur_x, cur_y, cur_s = t.pos_x, t.pos_y, base_scale_eff
                 for ts in times:
                     if ts in px_map:
                         cur_x = px_map[ts]
                     if ts in py_map:
                         cur_y = py_map[ts]
+                    if ts in s_map:
+                        cur_s = s_map[ts]
                     hx, vy = jianying_pos_to_fcp7_center(cur_x, cur_y)
+                    hx *= pos_scale_x
+                    vy *= pos_scale_y
+                    eff_scale = cur_s * crop_boost
+                    hx += crop_dx_per_scale * eff_scale
+                    vy += crop_dy_per_scale * eff_scale
                     kf = SubElement(p, "keyframe")
-                    _add_text(kf, "when", str(qclip.in_frame + us_to_frames(ts, fps)))
+                    _add_text(kf, "when", str(_kf_when_frame(ts, seg, fps)))
                     val = SubElement(kf, "value")
                     _add_text(val, "horiz", f"{hx:.6f}")
                     _add_text(val, "vert", f"{vy:.6f}")
             else:
                 hx, vy = jianying_pos_to_fcp7_center(t.pos_x, t.pos_y)
+                hx *= pos_scale_x
+                vy *= pos_scale_y
+                eff_scale = base_scale_eff * crop_boost
+                hx += crop_dx_per_scale * eff_scale
+                vy += crop_dy_per_scale * eff_scale
                 p = SubElement(eff, "parameter", authoringApp="PremierePro")
                 _add_text(p, "parameterid", "center")
                 _add_text(p, "name", "Center")
@@ -304,9 +533,27 @@ def _emit_video_filters(
                 _add_text(val, "horiz", f"{hx:.6f}")
                 _add_text(val, "vert", f"{vy:.6f}")
 
+    if has_crop:
+        filt = SubElement(clip_elem, "filter")
+        _add_text(filt, "enabled", "TRUE")
+        _add_text(filt, "start", "0")
+        _add_text(filt, "end", str(max(1, qclip.out_frame)))
+        eff = SubElement(filt, "effect")
+        _add_text(eff, "name", "Crop")
+        _add_text(eff, "effectid", "crop")
+        _add_text(eff, "effectcategory", "motion")
+        _add_text(eff, "effecttype", "motion")
+        _add_text(eff, "mediatype", "video")
+        _add_param(eff, "left", "left", value=f"{eff_crop_left * 100.0:.4f}", vmin="0", vmax="100")
+        _add_param(eff, "right", "right", value=f"{eff_crop_right * 100.0:.4f}", vmin="0", vmax="100")
+        _add_param(eff, "top", "top", value=f"{t.crop_top * 100.0:.4f}", vmin="0", vmax="100")
+        _add_param(eff, "bottom", "bottom", value=f"{t.crop_bottom * 100.0:.4f}", vmin="0", vmax="100")
+
     if has_alpha:
         filt = SubElement(clip_elem, "filter")
         _add_text(filt, "enabled", "TRUE")
+        _add_text(filt, "start", "0")
+        _add_text(filt, "end", str(max(1, qclip.out_frame)))
         eff = SubElement(filt, "effect")
         _add_text(eff, "name", "Opacity")
         _add_text(eff, "effectid", "opacity")
@@ -314,7 +561,7 @@ def _emit_video_filters(
         _add_text(eff, "effecttype", "motion")
         _add_text(eff, "mediatype", "video")
         kf_list = (
-            [(qclip.in_frame + us_to_frames(p.time_offset_us, fps), f"{jianying_alpha_to_fcp7_opacity(p.value):.2f}") for p in kfs.alpha]
+            [(_kf_when_frame(p.time_offset_us, seg, fps), f"{jianying_alpha_to_fcp7_opacity(p.value):.2f}") for p in kfs.alpha]
             if kfs.alpha
             else None
         )
@@ -322,7 +569,7 @@ def _emit_video_filters(
             eff,
             "opacity",
             "opacity",
-            value=None if kf_list else f"{jianying_alpha_to_fcp7_opacity(t.alpha):.2f}",
+            value=f"{jianying_alpha_to_fcp7_opacity(t.alpha):.2f}",
             vmin="0",
             vmax="100",
             keyframes=kf_list,
@@ -331,19 +578,40 @@ def _emit_video_filters(
     if not seg.speed.is_normal():
         filt = SubElement(clip_elem, "filter")
         _add_text(filt, "enabled", "TRUE")
+        _add_text(filt, "start", "-1")
+        _add_text(filt, "end", "-1")
         eff = SubElement(filt, "effect")
         _add_text(eff, "name", "Time Remap")
         _add_text(eff, "effectid", "timeremap")
         _add_text(eff, "effectcategory", "motion")
         _add_text(eff, "effecttype", "motion")
         _add_text(eff, "mediatype", "video")
-        speed_pct = seg.speed.speed * 100.0
-        if seg.speed.reverse:
-            speed_pct = -abs(speed_pct)
-        _add_param(eff, "variablespeed", "variablespeed", value="0", vmin="0", vmax="1")
-        _add_param(eff, "speed", "speed", value=f"{speed_pct:.4f}", vmin="-10000", vmax="10000")
-        _add_param(eff, "reverse", "reverse", value="TRUE" if seg.speed.reverse else "FALSE")
-        _add_param(eff, "frameblending", "frameblending", value="FALSE")
+        if seg.speed.is_curve and len(seg.speed.curve_points) >= 2 and not seg.speed.reverse:
+            src_in_f = max(0, us_to_frames(seg.source_start_us, fps))
+            src_dur_f = max(1, us_to_frames(seg.source_duration_us, fps))
+            tl_dur_f = max(1, qclip.end_frame - qclip.start_frame)
+            asset_dur_f = max(qclip.asset.duration_frames, src_in_f + src_dur_f)
+            g_kfs = _curve_speed_graphdict(seg.speed.curve_points, qclip.in_frame, tl_dur_f, src_in_f, src_dur_f)
+            _add_param(eff, "variablespeed", "variablespeed", value="1", vmin="0", vmax="1")
+            _add_param(eff, "speed", "speed", value="100", vmin="-10000", vmax="10000")
+            _add_param(eff, "reverse", "reverse", value="FALSE")
+            _add_param(eff, "frameblending", "frameblending", value="FALSE")
+            _add_param(
+                eff,
+                "graphdict",
+                "graphdict",
+                vmin="0",
+                vmax=str(asset_dur_f),
+                keyframes=[(w, f"{v:.4f}") for w, v in g_kfs],
+            )
+        else:
+            speed_pct = seg.speed.speed * 100.0
+            if seg.speed.reverse:
+                speed_pct = -abs(speed_pct)
+            _add_param(eff, "variablespeed", "variablespeed", value="0", vmin="0", vmax="1")
+            _add_param(eff, "speed", "speed", value=f"{speed_pct:.4f}", vmin="-10000", vmax="10000")
+            _add_param(eff, "reverse", "reverse", value="TRUE" if seg.speed.reverse else "FALSE")
+            _add_param(eff, "frameblending", "frameblending", value="FALSE")
 
 
 def _emit_audio_levels_filter(
@@ -373,7 +641,7 @@ def _emit_audio_levels_filter(
     keyframe_pairs: List[Tuple[int, str]] = []
     if kfs:
         for p in kfs:
-            keyframe_pairs.append((qclip.in_frame + us_to_frames(p.time_offset_us, fps), f"{max(0.0, p.value):.4f}"))
+            keyframe_pairs.append((_kf_when_frame(p.time_offset_us, seg, fps), f"{max(0.0, p.value):.4f}"))
     elif fade is not None and (fade.fade_in_us > 0 or fade.fade_out_us > 0):
         clip_len = max(1, qclip.out_frame - qclip.in_frame)
         in_f = qclip.in_frame
@@ -443,13 +711,16 @@ def _emit_transition_item(
 
     if color_rgb is not None:
         p = SubElement(eff, "parameter", authoringApp="PremierePro")
-        _add_text(p, "parameterid", "color")
+        _add_text(p, "parameterid", "dipcolor")
         _add_text(p, "name", "Color")
         val = SubElement(p, "value")
         _add_text(val, "alpha", "255")
         _add_text(val, "red", str(color_rgb[0]))
         _add_text(val, "green", str(color_rgb[1]))
         _add_text(val, "blue", str(color_rgb[2]))
+    _add_text(eff, "startratio", "0")
+    _add_text(eff, "endratio", "1")
+    _add_text(eff, "reverse", "FALSE")
 
 
 def _emit_audio_transition_item(
@@ -562,6 +833,92 @@ def _build_track_items_with_transitions(
     return qclips, transitions_after
 
 
+def _solid_generator_rgb(asset: MediaAsset) -> Optional[Tuple[int, int, int]]:
+    """Detect built-in Jianying offline solid-color mattes (e.g. 黑场 / 白场)."""
+    if asset.exists or asset.media_type != "photo":
+        return None
+    nl = (asset.name or "").strip().lower()
+    if nl in ("黑场", "黑屏", "black", "black.png", "black.jpg"):
+        return (0, 0, 0)
+    if nl in ("白场", "白屏", "white", "white.png", "white.jpg"):
+        return (255, 255, 255)
+    return None
+
+
+def _emit_solid_generator_item(
+    tr_elem: Element,
+    qc: _QuantizedClip,
+    rgb: Tuple[int, int, int],
+    has_trans_before: bool,
+    has_trans_after: bool,
+    in_frame: int,
+    out_frame: int,
+    seq_tb: int,
+    seq_ntsc: bool,
+    timeline: TimelineIR,
+) -> Element:
+    gen = SubElement(tr_elem, "generatoritem", id=qc.clip_id)
+    _add_text(gen, "name", qc.asset.name or "Color")
+    _add_text(gen, "duration", str(max(1, out_frame - in_frame + 240)))
+    _add_rate(gen, seq_tb, seq_ntsc)
+    _add_text(gen, "in", str(in_frame))
+    _add_text(gen, "out", str(out_frame))
+    _add_text(gen, "start", "-1" if has_trans_before else str(qc.start_frame))
+    _add_text(gen, "end", "-1" if has_trans_after else str(qc.end_frame))
+    _add_text(gen, "enabled", "TRUE")
+    eff = SubElement(gen, "effect")
+    _add_text(eff, "name", "Color")
+    _add_text(eff, "effectid", "Color")
+    _add_text(eff, "effectcategory", "Matte")
+    _add_text(eff, "effecttype", "generator")
+    _add_text(eff, "mediatype", "video")
+    p = SubElement(eff, "parameter")
+    _add_text(p, "parameterid", "fillcolor")
+    _add_text(p, "name", "Color")
+    val = SubElement(p, "value")
+    _add_text(val, "alpha", "255")
+    _add_text(val, "red", str(rgb[0]))
+    _add_text(val, "green", str(rgb[1]))
+    _add_text(val, "blue", str(rgb[2]))
+
+    # Resolve's Solid Color generator uses the timeline aspect ratio (e.g. 4:3),
+    # whereas Jianying's built-in 黑场/白场 PNG has its own aspect ratio (e.g. 16:9).
+    # Letterbox/pillarbox crop the generator so its visual rectangle matches Jianying.
+    t_orig = qc.seg.transform
+    aspect_crop_l = aspect_crop_r = aspect_crop_t = aspect_crop_b = 0.0
+    if qc.asset.width > 0 and qc.asset.height > 0 and timeline.width > 0 and timeline.height > 0:
+        src_ar = qc.asset.width / float(qc.asset.height)
+        can_ar = timeline.width / float(timeline.height)
+        if src_ar > can_ar + 1e-3:
+            bar = max(0.0, (1.0 - can_ar / src_ar) * 0.5)
+            aspect_crop_t = aspect_crop_b = bar
+        elif src_ar < can_ar - 1e-3:
+            bar = max(0.0, (1.0 - src_ar / can_ar) * 0.5)
+            aspect_crop_l = aspect_crop_r = bar
+
+    if aspect_crop_l or aspect_crop_t:
+        # Temporarily emit filters without crop_scale_boost (since generator already fits timeline),
+        # then append the aspect-ratio crop directly.
+        _emit_video_filters(gen, qc, timeline.fps, canvas_w=timeline.width, canvas_h=timeline.height, is_generator=True)
+        cfilt = SubElement(gen, "filter")
+        _add_text(cfilt, "enabled", "TRUE")
+        _add_text(cfilt, "start", "0")
+        _add_text(cfilt, "end", str(max(1, out_frame)))
+        ceff = SubElement(cfilt, "effect")
+        _add_text(ceff, "name", "Crop")
+        _add_text(ceff, "effectid", "crop")
+        _add_text(ceff, "effectcategory", "motion")
+        _add_text(ceff, "effecttype", "motion")
+        _add_text(ceff, "mediatype", "video")
+        _add_param(ceff, "left", "left", value=f"{max(t_orig.crop_left, aspect_crop_l) * 100.0:.4f}", vmin="0", vmax="100")
+        _add_param(ceff, "right", "right", value=f"{max(t_orig.crop_right, aspect_crop_r) * 100.0:.4f}", vmin="0", vmax="100")
+        _add_param(ceff, "top", "top", value=f"{max(t_orig.crop_top, aspect_crop_t) * 100.0:.4f}", vmin="0", vmax="100")
+        _add_param(ceff, "bottom", "bottom", value=f"{max(t_orig.crop_bottom, aspect_crop_b) * 100.0:.4f}", vmin="0", vmax="100")
+    else:
+        _emit_video_filters(gen, qc, timeline.fps, canvas_w=timeline.width, canvas_h=timeline.height)
+    return gen
+
+
 def export_fcp7_xml(timeline: TimelineIR, output_path: Path) -> Path:
     """Export TimelineIR as a DaVinci Resolve compatible FCP7 XML (xmeml v5) file."""
     output_path = Path(output_path)
@@ -667,22 +1024,49 @@ def export_fcp7_xml(timeline: TimelineIR, output_path: Path) -> Path:
             has_trans_before = (i - 1) in trans_after
             has_trans_after = i in trans_after
 
-            clip_elem = SubElement(tr_elem, "clipitem", id=qc.clip_id)
-            video_clip_elements_by_id[qc.clip_id] = clip_elem
-            mc_id = masterclip_ids.get(qc.seg.media_key)
-            if mc_id:
-                _add_text(clip_elem, "masterclipid", mc_id)
-            _add_text(clip_elem, "name", qc.asset.name or os.path.basename(qc.asset.path) or qc.clip_id)
-            _add_text(clip_elem, "enabled", "TRUE")
-            _add_text(clip_elem, "duration", str(max(1, qc.asset.duration_frames or (qc.out_frame - qc.in_frame))))
-            _add_rate(clip_elem, seq_tb, seq_ntsc)
-            _add_text(clip_elem, "start", "-1" if has_trans_before else str(qc.start_frame))
-            _add_text(clip_elem, "end", "-1" if has_trans_after else str(qc.end_frame))
-            _add_text(clip_elem, "in", str(qc.in_frame))
-            _add_text(clip_elem, "out", str(qc.out_frame))
+            # In FCP7 XML, when a clip starts with <start>-1</start> after a transition,
+            # DaVinci Resolve anchors <in> at the transition's <start> (cut - half_l),
+            # adding +half_l at the cut point. Subtract half_l so the cut frame is exact.
+            trans_in_shift = 0
+            if has_trans_before:
+                prev_t_start = trans_after[i - 1][0]
+                prev_cut = qclips[i - 1].end_frame
+                trans_in_shift = max(0, prev_cut - prev_t_start)
+            emit_in = max(0, qc.in_frame - trans_in_shift)
+            emit_out = max(emit_in + 1, qc.out_frame - trans_in_shift)
 
-            _emit_file_element(clip_elem, qc.asset, qc.file_id, emitted_files, seq_tb, seq_ntsc)
-            _emit_video_filters(clip_elem, qc, timeline.fps)
+            solid_rgb = _solid_generator_rgb(qc.asset)
+            if solid_rgb is not None:
+                gen_elem = _emit_solid_generator_item(
+                    tr_elem,
+                    qc,
+                    solid_rgb,
+                    has_trans_before,
+                    has_trans_after,
+                    emit_in,
+                    emit_out,
+                    seq_tb,
+                    seq_ntsc,
+                    timeline,
+                )
+                video_clip_elements_by_id[qc.clip_id] = gen_elem
+            else:
+                clip_elem = SubElement(tr_elem, "clipitem", id=qc.clip_id)
+                video_clip_elements_by_id[qc.clip_id] = clip_elem
+                mc_id = masterclip_ids.get(qc.seg.media_key)
+                if mc_id:
+                    _add_text(clip_elem, "masterclipid", mc_id)
+                _add_text(clip_elem, "name", qc.asset.name or os.path.basename(qc.asset.path) or qc.clip_id)
+                _add_text(clip_elem, "enabled", "TRUE")
+                _add_text(clip_elem, "duration", str(max(1, qc.asset.duration_frames or (qc.out_frame - qc.in_frame))))
+                _add_rate(clip_elem, seq_tb, seq_ntsc)
+                _add_text(clip_elem, "start", "-1" if has_trans_before else str(qc.start_frame))
+                _add_text(clip_elem, "end", "-1" if has_trans_after else str(qc.end_frame))
+                _add_text(clip_elem, "in", str(emit_in))
+                _add_text(clip_elem, "out", str(emit_out))
+
+                _emit_file_element(clip_elem, qc.asset, qc.file_id, emitted_files, seq_tb, seq_ntsc)
+                _emit_video_filters(clip_elem, qc, timeline.fps, canvas_w=timeline.width, canvas_h=timeline.height)
 
             if has_trans_after:
                 t_start, t_end, align, tr_obj = trans_after[i]
@@ -734,6 +1118,14 @@ def export_fcp7_xml(timeline: TimelineIR, output_path: Path) -> Path:
                 has_trans_after = j in trans_map
                 ch_clip_id = aqc.clip_id if num_channels == 1 else f"{aqc.clip_id}-ch{ch}"
 
+                a_trans_shift = 0
+                if has_trans_before:
+                    prev_t_start = trans_map[j - 1][0]
+                    prev_cut = qclips[j - 1].end_frame
+                    a_trans_shift = max(0, prev_cut - prev_t_start)
+                a_emit_in = max(0, aqc.in_frame - a_trans_shift)
+                a_emit_out = max(a_emit_in + 1, aqc.out_frame - a_trans_shift)
+
                 aclip_elem = SubElement(a_tr_elem, "clipitem", id=ch_clip_id)
                 channel_clip_elems[(j, ch)] = aclip_elem
                 mc_id = masterclip_ids.get(aqc.seg.media_key)
@@ -745,8 +1137,8 @@ def export_fcp7_xml(timeline: TimelineIR, output_path: Path) -> Path:
                 _add_rate(aclip_elem, seq_tb, seq_ntsc)
                 _add_text(aclip_elem, "start", "-1" if has_trans_before else str(aqc.start_frame))
                 _add_text(aclip_elem, "end", "-1" if has_trans_after else str(aqc.end_frame))
-                _add_text(aclip_elem, "in", str(aqc.in_frame))
-                _add_text(aclip_elem, "out", str(aqc.out_frame))
+                _add_text(aclip_elem, "in", str(a_emit_in))
+                _add_text(aclip_elem, "out", str(a_emit_out))
                 _emit_file_element(aclip_elem, aqc.asset, aqc.file_id, emitted_files, seq_tb, seq_ntsc)
 
                 st = SubElement(aclip_elem, "sourcetrack")
@@ -819,7 +1211,15 @@ def export_fcp7_xml(timeline: TimelineIR, output_path: Path) -> Path:
     if current_a_track_idx == 0:
         SubElement(audio_elem, "track")
 
-    # Sequence-level markers for unmapped transitions / curve speed notes
+    # Sequence-level markers for unmapped transitions / effect tracks / caveats
+    _marker_rgb = {
+        "purple": (160, 64, 255),
+        "cyan": (0, 200, 255),
+        "yellow": (255, 220, 0),
+        "red": (255, 64, 64),
+        "pink": (255, 110, 190),
+        "blue": (0, 128, 255),
+    }
     for m in extra_markers:
         mk = SubElement(seq, "marker")
         _add_text(mk, "name", m.name)
@@ -828,6 +1228,13 @@ def export_fcp7_xml(timeline: TimelineIR, output_path: Path) -> Path:
         m_out = m_in + us_to_frames(m.duration_us, timeline.fps) if m.duration_us > 0 else -1
         _add_text(mk, "in", str(m_in))
         _add_text(mk, "out", str(m_out))
+        rgb = _marker_rgb.get((m.color or "blue").lower())
+        if rgb is not None:
+            col = SubElement(mk, "color")
+            _add_text(col, "alpha", "255")
+            _add_text(col, "red", str(rgb[0]))
+            _add_text(col, "green", str(rgb[1]))
+            _add_text(col, "blue", str(rgb[2]))
 
     raw_xml = tostring(xmeml, encoding="unicode")
     pretty_str = minidom.parseString(raw_xml).toprettyxml(indent="  ", encoding="utf-8").decode("utf-8")

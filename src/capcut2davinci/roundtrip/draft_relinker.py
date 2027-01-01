@@ -7,13 +7,14 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from ..importers.fcp7_xml_import import XmlTimeline, XmlVideoClip, import_fcp7_xml
+from ..importers.fcp7_xml_import import XmlTimeline, XmlVideoClip, _parse_tc_to_frames, import_fcp7_xml
 from ..loader import (
     discover_draft_timelines,
     is_probably_plaintext_json,
@@ -22,7 +23,7 @@ from ..loader import (
 )
 from ..media_probe import MediaProbeCache, enrich_media_asset
 from ..models import MediaAsset
-from ..parser import _resolve_draft_media_path, detect_time_unit, to_us
+from ..parser import _RelinkIndex, _resolve_draft_media_path, detect_time_unit, to_us
 
 DEFAULT_JIANYING_DRAFTS_ROOT = Path.home() / "Movies/JianyingPro/User Data/Projects/com.lveditor.draft"
 DEFAULT_EXPORT_ROOT = Path.home() / "Movies/Capcut2DaVinci Exports"
@@ -48,6 +49,8 @@ class _DraftVideoSegRef:
     orig_resolved_path: str
     orig_name: str
     orig_has_audio: bool
+    is_compound: bool = False
+    orig_tc_frame: int = 0
 
 
 def _us_to_frames(us: int, fps: float) -> int:
@@ -74,7 +77,9 @@ def _collect_draft_video_segments(
     raw: Dict[str, Any],
     draft_dir: str,
     probe_cache: MediaProbeCache,
+    relink_dirs: Sequence[str] = (),
 ) -> Tuple[float, str, List[_DraftVideoSegRef]]:
+    relink_index = _RelinkIndex(relink_dirs) if relink_dirs else None
     unit = detect_time_unit(raw)
     canvas = raw.get("canvas_config") or {}
     fps = float(raw.get("fps") or canvas.get("fps") or 30.0)
@@ -85,6 +90,11 @@ def _collect_draft_video_segments(
         str(m["id"]): m
         for m in ((raw.get("materials") or {}).get("videos") or [])
         if isinstance(m, dict) and "id" in m
+    }
+    drafts_ids = {
+        str(d["id"])
+        for d in ((raw.get("materials") or {}).get("drafts") or [])
+        if isinstance(d, dict) and "id" in d
     }
 
     raw_video_tracks: List[Tuple[int, int, Dict[str, Any]]] = []
@@ -116,9 +126,12 @@ def _collect_draft_video_segments(
             src_dur_us = to_us(source_tr.get("duration", tl_dur_us), unit)
 
             orig_path = str(mat.get("path") or "").strip()
-            resolved = _resolve_draft_media_path(orig_path, draft_dir, str(mat.get("material_name") or ""), None, False)
+            resolved = _resolve_draft_media_path(
+                orig_path, draft_dir, str(mat.get("material_name") or ""), relink_index, False
+            )
             has_audio = bool(mat.get("has_audio", False))
-            if not has_audio and resolved and os.path.isfile(resolved):
+            orig_tc_frame = 0
+            if resolved and os.path.isfile(resolved):
                 probe_asset = MediaAsset(
                     media_key=resolved,
                     path=resolved,
@@ -126,8 +139,12 @@ def _collect_draft_video_segments(
                     media_type="video",
                 )
                 enrich_media_asset(probe_asset, probe_cache, timeline_fps=fps)
-                has_audio = probe_asset.has_audio
+                if not has_audio:
+                    has_audio = probe_asset.has_audio
+                if probe_asset.timecode:
+                    orig_tc_frame = _parse_tc_to_frames(probe_asset.timecode, fps)
 
+            is_compound = any(str(r) in drafts_ids for r in (seg.get("extra_material_refs") or []))
             refs.append(
                 _DraftVideoSegRef(
                     track_order=order_idx,
@@ -147,24 +164,52 @@ def _collect_draft_video_segments(
                     orig_resolved_path=resolved,
                     orig_name=str(mat.get("material_name") or os.path.basename(orig_path) or mat_id),
                     orig_has_audio=has_audio,
+                    is_compound=is_compound,
+                    orig_tc_frame=orig_tc_frame,
                 )
             )
     return fps, unit, refs
 
 
+def _is_excluded(patterns: Sequence[str], *candidates: str) -> bool:
+    if not patterns:
+        return False
+    cleaned = [p.strip().lower() for p in patterns if p and p.strip()]
+    if not cleaned:
+        return False
+    for cand in candidates:
+        low = (cand or "").lower()
+        if not low:
+            continue
+        for pat in cleaned:
+            if pat in low:
+                return True
+    return False
+
+
 def _match_segments_to_xml(
     refs: List[_DraftVideoSegRef],
     xml_tl: XmlTimeline,
-) -> Dict[int, Tuple[XmlVideoClip, float]]:
-    """Match draft video segments to XML video clips by track + timeline frame interval IoU."""
+    exclude_names: Sequence[str] = (),
+) -> Tuple[Dict[int, Tuple[XmlVideoClip, float]], Dict[int, List[XmlVideoClip]]]:
+    """Match draft video segments to XML video clips (1-to-1 and 1-to-Many for expanded compound/split clips)."""
     matches: Dict[int, Tuple[XmlVideoClip, float]] = {}
+    compound_matches: Dict[int, List[XmlVideoClip]] = {}
     used_xml_ids: set = set()
+    excluded_ref_indices = {
+        idx for idx, ref in enumerate(refs) if _is_excluded(exclude_names, ref.orig_name, ref.orig_path)
+    }
+    eligible_clips = [
+        xc for xc in xml_tl.clips if not _is_excluded(exclude_names, xc.name, xc.media_name, xc.media_path)
+    ]
 
     # Pass 1: same track index with IoU >= 0.85
     for idx, ref in enumerate(refs):
+        if idx in excluded_ref_indices:
+            continue
         best_clip: Optional[XmlVideoClip] = None
         best_iou = 0.0
-        for xc in xml_tl.clips:
+        for xc in eligible_clips:
             if xc.clip_id in used_xml_ids or xc.track_index != ref.track_order:
                 continue
             iou = _interval_iou(ref.tl_start_frame, ref.tl_end_frame, xc.timeline_start_frame, xc.timeline_end_frame)
@@ -177,11 +222,11 @@ def _match_segments_to_xml(
 
     # Pass 2: cross-track fallback with IoU >= 0.90
     for idx, ref in enumerate(refs):
-        if idx in matches:
+        if idx in matches or idx in excluded_ref_indices:
             continue
         best_clip = None
         best_iou = 0.0
-        for xc in xml_tl.clips:
+        for xc in eligible_clips:
             if xc.clip_id in used_xml_ids:
                 continue
             iou = _interval_iou(ref.tl_start_frame, ref.tl_end_frame, xc.timeline_start_frame, xc.timeline_end_frame)
@@ -192,7 +237,67 @@ def _match_segments_to_xml(
             matches[idx] = (best_clip, best_iou)
             used_xml_ids.add(best_clip.clip_id)
 
-    return matches
+    # Pass 3: 1-to-Many matching for flattened compound clips (or split clips)
+    for idx, ref in enumerate(refs):
+        if idx in matches or idx in excluded_ref_indices:
+            continue
+        ref_dur = ref.tl_end_frame - ref.tl_start_frame
+        if ref_dur <= 0:
+            continue
+        win_start = ref.tl_start_frame - 2
+        win_end = ref.tl_end_frame + 2
+
+        def _collect_subclips(same_track_only: bool) -> List[XmlVideoClip]:
+            found: List[XmlVideoClip] = []
+            for xc in eligible_clips:
+                if xc.clip_id in used_xml_ids:
+                    continue
+                if same_track_only and xc.track_index != ref.track_order:
+                    continue
+                xc_dur = xc.timeline_end_frame - xc.timeline_start_frame
+                if xc_dur <= 0:
+                    continue
+                overlap = max(0, min(win_end, xc.timeline_end_frame) - max(win_start, xc.timeline_start_frame))
+                if overlap >= 0.80 * xc_dur:
+                    found.append(xc)
+            found.sort(key=lambda c: (c.timeline_start_frame, c.timeline_end_frame))
+            return found
+
+        sub_clips = _collect_subclips(same_track_only=True)
+        if not sub_clips and ref.is_compound:
+            sub_clips = _collect_subclips(same_track_only=False)
+
+        min_required = 1 if ref.is_compound else 2
+        if len(sub_clips) < min_required:
+            continue
+
+        covered = sum(
+            max(0, min(ref.tl_end_frame, c.timeline_end_frame) - max(ref.tl_start_frame, c.timeline_start_frame))
+            for c in sub_clips
+        )
+        if covered / ref_dur >= 0.50:
+            compound_matches[idx] = sub_clips
+            for c in sub_clips:
+                used_xml_ids.add(c.clip_id)
+
+    # Pass 4: relaxed same-track 1-to-1 matching (IoU >= 0.55) for slightly slid/rolled cut points
+    for idx, ref in enumerate(refs):
+        if idx in matches or idx in compound_matches or idx in excluded_ref_indices:
+            continue
+        best_clip = None
+        best_iou = 0.0
+        for xc in eligible_clips:
+            if xc.clip_id in used_xml_ids or xc.track_index != ref.track_order:
+                continue
+            iou = _interval_iou(ref.tl_start_frame, ref.tl_end_frame, xc.timeline_start_frame, xc.timeline_end_frame)
+            if iou > best_iou:
+                best_iou = iou
+                best_clip = xc
+        if best_clip is not None and best_iou >= 0.55:
+            matches[idx] = (best_clip, best_iou)
+            used_xml_ids.add(best_clip.clip_id)
+
+    return matches, compound_matches
 
 
 def _build_preview_dict(
@@ -202,16 +307,20 @@ def _build_preview_dict(
     xml_tl: XmlTimeline,
     refs: List[_DraftVideoSegRef],
     matches: Dict[int, Tuple[XmlVideoClip, float]],
+    compound_matches: Dict[int, List[XmlVideoClip]],
     preserve_audio: bool,
 ) -> Dict[str, Any]:
     items: List[Dict[str, Any]] = []
     matched_count = 0
     online_count = 0
     audio_preserve_count = 0
+    compound_expanded_count = 0
+    expanded_subclips_count = 0
 
     for idx, ref in enumerate(refs):
         pair = matches.get(idx)
-        if pair is None:
+        sub_clips = compound_matches.get(idx)
+        if pair is None and not sub_clips:
             items.append(
                 {
                     "track_label": f"V{ref.track_order + 1}",
@@ -231,6 +340,35 @@ def _build_preview_dict(
                     "will_preserve_audio": False,
                 }
             )
+            continue
+
+        if sub_clips:
+            matched_count += 1
+            compound_expanded_count += 1
+            expanded_subclips_count += len(sub_clips)
+            if all(xc.media_exists for xc in sub_clips):
+                online_count += 1
+            for k, xc in enumerate(sub_clips, start=1):
+                items.append(
+                    {
+                        "track_label": f"V{ref.track_order + 1}",
+                        "timeline_start_frame": xc.timeline_start_frame,
+                        "timeline_end_frame": xc.timeline_end_frame,
+                        "orig_name": f"{ref.orig_name} [复合子片段 {k}/{len(sub_clips)}]",
+                        "orig_in_frame": ref.orig_in_frame,
+                        "orig_out_frame": ref.orig_out_frame,
+                        "matched": True,
+                        "is_compound_subclip": True,
+                        "graded_name": xc.media_name,
+                        "graded_path": xc.media_path,
+                        "graded_exists": xc.media_exists,
+                        "graded_has_audio": xc.media_has_audio,
+                        "new_in_frame": xc.source_in_frame,
+                        "new_out_frame": xc.source_out_frame,
+                        "iou": 1.0,
+                        "will_preserve_audio": False,
+                    }
+                )
             continue
 
         xc, iou = pair
@@ -270,6 +408,7 @@ def _build_preview_dict(
             }
         )
 
+    matched_track_orders = {refs[i].track_order for i in matches} | {refs[i].track_order for i in compound_matches}
     return {
         "draft_name": draft_name,
         "draft_dir": str(draft_dir),
@@ -279,8 +418,10 @@ def _build_preview_dict(
         "matched_count": matched_count,
         "unmatched_count": len(refs) - matched_count,
         "online_count": online_count,
+        "compound_expanded_count": compound_expanded_count,
+        "expanded_subclips_count": expanded_subclips_count,
         "audio_preserve_count": audio_preserve_count,
-        "stacked_tracks_count": len({refs[i].track_order for i in matches}),
+        "stacked_tracks_count": len(matched_track_orders),
         "jianying_drafts_root": str(DEFAULT_JIANYING_DRAFTS_ROOT),
         "items": items,
         "warnings": list(xml_tl.warnings),
@@ -295,6 +436,7 @@ def preview_graded_relink(
     probe_media: bool = True,
     relink_dirs: Sequence[str] = (),
     preserve_audio: bool = True,
+    exclude_names: Sequence[str] = (),
 ) -> Dict[str, Any]:
     """Build a non-destructive preview of how graded XML clips match an existing Jianying draft."""
     loaded = discover_draft_timelines(Path(draft_path), auto_decrypt=True)
@@ -309,8 +451,8 @@ def preview_graded_relink(
     raw = read_json_file(entry.json_path, auto_decrypt=True)
     xml_tl = import_fcp7_xml(Path(xml_path), probe_media=probe_media, relink_dirs=relink_dirs)
     probe_cache = MediaProbeCache(enable_probe=probe_media)
-    _, _, refs = _collect_draft_video_segments(raw, str(loaded.draft_dir), probe_cache)
-    matches = _match_segments_to_xml(refs, xml_tl)
+    _, _, refs = _collect_draft_video_segments(raw, str(loaded.draft_dir), probe_cache, relink_dirs=relink_dirs)
+    matches, compound_matches = _match_segments_to_xml(refs, xml_tl, exclude_names=exclude_names)
     return _build_preview_dict(
         loaded.draft_name,
         loaded.draft_dir,
@@ -318,6 +460,7 @@ def preview_graded_relink(
         xml_tl,
         refs,
         matches,
+        compound_matches,
         preserve_audio=preserve_audio,
     )
 
@@ -466,8 +609,11 @@ def _clone_extra_material_refs(
     materials: Dict[str, Any],
     lookup: Dict[str, Tuple[str, Dict[str, Any]]],
     id_remap: Dict[str, str],
+    *,
+    exclude_buckets: Sequence[str] = (),
 ) -> List[str]:
-    """Deep-copy visual extra_material_refs with fresh UUIDs, excluding audio-only objects."""
+    """Deep-copy visual extra_material_refs with fresh UUIDs, excluding audio-only (and specified) objects."""
+    skip_buckets = _AUDIO_ONLY_BUCKETS | set(exclude_buckets)
     new_refs: List[str] = []
     for ref_id in orig_refs:
         sid = str(ref_id)
@@ -475,7 +621,7 @@ def _clone_extra_material_refs(
         if not found:
             continue
         bucket, orig_obj = found
-        if bucket in _AUDIO_ONLY_BUCKETS:
+        if bucket in skip_buckets:
             continue
         if sid in id_remap:
             new_refs.append(id_remap[sid])
@@ -561,6 +707,34 @@ def _hide_original_video_track(track: Dict[str, Any]) -> None:
         seg["track_attribute"] = int(seg.get("track_attribute") or 0) | 2
 
 
+def _hide_matched_original_segment(seg: Dict[str, Any], ref: _DraftVideoSegRef) -> None:
+    """Hide a single matched segment's video on an original track while preserving its audio & effects."""
+    clip_cfg = seg.setdefault("clip", {})
+    clip_cfg["alpha"] = 0.0
+    kfs = seg.get("common_keyframes")
+    if isinstance(kfs, list):
+        seg["common_keyframes"] = [
+            kf
+            for kf in kfs
+            if str(kf.get("keyframe_property") or kf.get("property_type") or "") != "KFTypeAlpha"
+        ]
+    vol_raw = seg.get("volume")
+    vol_val = 1.0 if vol_raw is None else float(vol_raw)
+    seg_mute = bool(seg.get("mute", False))
+    if (not ref.orig_has_audio) or seg_mute or vol_val <= 1e-4:
+        seg["visible"] = False
+
+
+def _fast_copy_file(src: Any, dst: Any) -> str:
+    """Copy file using instant APFS CoW clonefile on macOS when possible, else shutil.copy2."""
+    src_s, dst_s = str(src), str(dst)
+    if sys.platform == "darwin":
+        res = subprocess.run(["cp", "-c", src_s, dst_s], capture_output=True, check=False)
+        if res.returncode == 0:
+            return dst_s
+    return str(shutil.copy2(src_s, dst_s))
+
+
 def _stage_graded_media_path(
     xc: XmlVideoClip,
     new_draft_dir: Path,
@@ -574,11 +748,31 @@ def _stage_graded_media_path(
         local_res_dir.mkdir(parents=True, exist_ok=True)
         dest_filename = f"{uuid.uuid4().hex[:8]}_{os.path.basename(xc.media_path)}"
         dest_file = local_res_dir / dest_filename
-        shutil.copy2(xc.media_path, dest_file)
+        _fast_copy_file(xc.media_path, dest_file)
         placeholder = f"{DRAFT_PLACEHOLDER_PREFIX}/Resources/local/{dest_filename}"
         copied_cache[xc.media_path] = placeholder
         return placeholder
     return xc.media_path
+
+
+def _shift_segment_keyframe_offsets(seg: Dict[str, Any], delta_raw: int) -> None:
+    """Shift Jianying common_keyframes time_offset (source-media coordinates) when source_timerange.start moves."""
+    if delta_raw == 0:
+        return
+    kfs = seg.get("common_keyframes")
+    if not isinstance(kfs, list):
+        return
+    for kf in kfs:
+        if not isinstance(kf, dict):
+            continue
+        for list_key in ("keyframe_list", "keyframes"):
+            pts = kf.get(list_key)
+            if not isinstance(pts, list):
+                continue
+            for pt in pts:
+                if isinstance(pt, dict):
+                    old_to = int(pt.get("time_offset") or 0)
+                    pt["time_offset"] = max(0, old_to + delta_raw)
 
 
 def _patch_segment_for_graded_clip(
@@ -591,8 +785,16 @@ def _patch_segment_for_graded_clip(
     reset_transform: bool,
     meta_by_local_id: Dict[str, Dict[str, Any]],
     warnings: List[str],
+    *,
+    ref_tl_start_us: Optional[int] = None,
+    ref_orig_dur_us: Optional[int] = None,
+    ref_orig_in_frame: Optional[int] = None,
+    ref_orig_tc_frame: int = 0,
+    fps: float = 0.0,
 ) -> None:
-    new_dur_raw = xc.media_duration_us * 1000 if unit == "ns" else xc.media_duration_us
+    mult = 1000 if unit == "ns" else 1
+    orig_src_start_raw = int((seg.get("source_timerange") or {}).get("start") or 0)
+    new_dur_raw = xc.media_duration_us * mult
     target_mat["path"] = stored_path
     target_mat["material_name"] = xc.media_name
     if xc.media_width > 0:
@@ -603,9 +805,66 @@ def _patch_segment_for_graded_clip(
         target_mat["duration"] = new_dur_raw
     target_mat["has_audio"] = bool(xc.media_has_audio)
 
+    # Clear stale pre-rendered algorithm/proxy cache files (e.g. optical-flow ComplementFrame mp4 in Resources/videoAlg/)
+    va = target_mat.get("video_algorithm")
+    if isinstance(va, dict) and (va.get("path") or va.get("algorithms")):
+        alg_types = [
+            str(a.get("type") or "")
+            for a in (va.get("algorithms") or [])
+            if isinstance(a, dict) and a.get("type")
+        ]
+        label = "/".join(alg_types) if alg_types else "视频算法缓存"
+        warnings.append(
+            f"调色片段 '{xc.media_name}' 原先带有剪映预渲染缓存（{label}），已自动清除旧代理缓存以显示新调色画面；"
+            "如需该效果请在剪映中对调色片段重新开启。"
+        )
+        target_mat["video_algorithm"] = {"path": "", "story_video_modify_video_config": {}}
+    if isinstance(target_mat.get("stable"), dict):
+        target_mat["stable"] = {"time_range": {}}
+    if isinstance(target_mat.get("matting"), dict) and target_mat["matting"].get("path"):
+        target_mat["matting"] = {"path": ""}
+    for stale_key in ("intensifies_path", "reverse_intensifies_path", "reverse_path"):
+        if target_mat.get(stale_key):
+            target_mat[stale_key] = ""
+
     new_src_start_us = max(0, xc.source_in_us)
+    if ref_tl_start_us is not None:
+        tl_shift_us = ref_tl_start_us - xc.timeline_start_us
+        if abs(tl_shift_us) >= 1000:
+            spd = xc.speed_ratio if xc.speed_ratio > 0 else 1.0
+            src_shift_us = int(round(tl_shift_us * spd))
+            if xc.reverse:
+                src_shift_us = -src_shift_us
+            new_src_start_us = max(0, new_src_start_us + src_shift_us)
+            if abs(tl_shift_us) >= 42_000:
+                warnings.append(
+                    f"调色片段 '{xc.media_name}' 在达芬奇与剪映入点相差 {tl_shift_us / 1_000_000.0:+.2f}s，"
+                    "已利用手柄余量自动补偿源入点以保持帧精确同步。"
+                )
+
+    # Fine-align ±1..3 frame retime quantization using SMPTE timecode when both original and graded carry TC
+    if (
+        fps > 0
+        and ref_orig_tc_frame > 0
+        and xc.media_timecode_frame > 0
+        and ref_orig_in_frame is not None
+        and abs((xc.media_fps or fps) - fps) < 0.05
+    ):
+        xml_in_f = _us_to_frames(new_src_start_us, fps)
+        tc_in_f = (ref_orig_tc_frame + ref_orig_in_frame) - xc.media_timecode_frame
+        if 0 <= tc_in_f and abs(tc_in_f - xml_in_f) <= 3 and tc_in_f != xml_in_f:
+            new_src_start_us = _frames_to_us(tc_in_f, fps)
+
     is_normal_speed = abs(xc.speed_ratio - 1.0) < 1e-2 and not xc.reverse
-    new_src_dur_us = tl_dur_us if is_normal_speed else max(1, xc.source_out_us - xc.source_in_us)
+    if is_normal_speed:
+        new_src_dur_us = tl_dur_us
+    elif ref_orig_dur_us is not None and ref_orig_dur_us > 0 and (
+        xc.media_duration_us <= 0 or new_src_start_us + ref_orig_dur_us <= xc.media_duration_us
+    ):
+        new_src_dur_us = ref_orig_dur_us
+    else:
+        new_src_dur_us = max(1, xc.source_out_us - xc.source_in_us)
+
     if xc.media_duration_us > 0 and new_src_start_us + new_src_dur_us > xc.media_duration_us:
         if xc.media_duration_us >= new_src_dur_us:
             new_src_start_us = max(0, xc.media_duration_us - new_src_dur_us)
@@ -619,10 +878,12 @@ def _patch_segment_for_graded_clip(
             new_src_start_us = 0
             new_src_dur_us = xc.media_duration_us
 
+    new_src_start_raw = new_src_start_us * mult
     seg["source_timerange"] = {
-        "start": new_src_start_us * 1000 if unit == "ns" else new_src_start_us,
-        "duration": new_src_dur_us * 1000 if unit == "ns" else new_src_dur_us,
+        "start": new_src_start_raw,
+        "duration": new_src_dur_us * mult,
     }
+    _shift_segment_keyframe_offsets(seg, new_src_start_raw - orig_src_start_raw)
 
     if reset_transform:
         clip_cfg = seg.setdefault("clip", {})
@@ -696,30 +957,328 @@ def _clone_video_material(
     return new_mat
 
 
+def _build_expanded_graded_segments(
+    template_seg: Dict[str, Any],
+    ref: _DraftVideoSegRef,
+    sub_clips: Sequence[XmlVideoClip],
+    materials: Dict[str, Any],
+    videos_list: List[Dict[str, Any]],
+    mat_lookup: Dict[str, Tuple[str, Dict[str, Any]]],
+    unit: str,
+    new_draft_dir: Path,
+    copy_media: bool,
+    copied_cache: Dict[str, str],
+    reset_transform: bool,
+    meta_items: List[Dict[str, Any]],
+    meta_by_local_id: Dict[str, Dict[str, Any]],
+    new_local_ids: List[str],
+    warnings: List[str],
+    *,
+    mute_segment: bool = True,
+) -> List[Dict[str, Any]]:
+    """Expand one original (compound) draft segment slot into M graded video segments."""
+    mult = 1000 if unit == "ns" else 1
+    out_segs: List[Dict[str, Any]] = []
+    speeds_list: List[Dict[str, Any]] = materials.setdefault("speeds", [])
+    orig_extra = list(template_seg.get("extra_material_refs") or [])
+
+    for sub_idx, xc in enumerate(sub_clips):
+        sub_seg = copy.deepcopy(template_seg)
+        sub_seg["id"] = str(uuid.uuid4()).upper()
+        if "track_attribute" in sub_seg:
+            cleared = int(sub_seg.get("track_attribute") or 0) & ~2
+            if cleared == 0:
+                sub_seg.pop("track_attribute", None)
+            else:
+                sub_seg["track_attribute"] = cleared
+        if mute_segment:
+            sub_seg["volume"] = 0.0
+
+        # Strip compound 'drafts' ref and wrapper 'speeds' ref; keep outgoing transition only on last split piece
+        is_last = sub_idx == len(sub_clips) - 1
+        sub_extra = _clone_extra_material_refs(
+            orig_extra,
+            materials,
+            mat_lookup,
+            {},
+            exclude_buckets=("drafts", "speeds") if is_last else ("drafts", "speeds", "transitions"),
+        )
+        speed_val = float(xc.speed_ratio) if xc.speed_ratio > 0 else 1.0
+        sub_seg["speed"] = speed_val
+        sub_seg["reverse"] = bool(xc.reverse)
+        if abs(speed_val - 1.0) > 1e-3:
+            spd_id = str(uuid.uuid4()).upper()
+            spd_obj = {
+                "id": spd_id,
+                "type": "speed",
+                "mode": 0,
+                "speed": speed_val,
+                "curve_speed": None,
+            }
+            speeds_list.append(spd_obj)
+            mat_lookup[spd_id] = ("speeds", spd_obj)
+            sub_extra.append(spd_id)
+        sub_seg["extra_material_refs"] = sub_extra
+
+        # Wrapper keyframes don't map cleanly across M sub-clips; drop them on multi-clip expansion
+        if len(sub_clips) > 1 and "common_keyframes" in sub_seg:
+            sub_seg["common_keyframes"] = []
+        elif "common_keyframes" in sub_seg:
+            sub_seg["common_keyframes"] = _clone_visual_keyframes(sub_seg.get("common_keyframes"))
+
+        sub_tl_start_us = max(0, xc.timeline_start_us)
+        sub_tl_dur_us = max(1, xc.timeline_end_us - xc.timeline_start_us)
+        sub_seg["target_timerange"] = {
+            "start": sub_tl_start_us * mult,
+            "duration": sub_tl_dur_us * mult,
+        }
+
+        cloned_mat = _clone_video_material(
+            ref.mat, videos_list, meta_items, meta_by_local_id, new_local_ids
+        )
+        cloned_mat["type"] = "video"
+        sub_seg["material_id"] = cloned_mat["id"]
+        stored_path = _stage_graded_media_path(xc, new_draft_dir, copy_media, copied_cache)
+        _patch_segment_for_graded_clip(
+            sub_seg,
+            cloned_mat,
+            xc,
+            sub_tl_dur_us,
+            unit,
+            stored_path,
+            reset_transform,
+            meta_by_local_id,
+            warnings,
+        )
+        out_segs.append(sub_seg)
+    return out_segs
+
+
+def _relink_compound_clip_editable(
+    template_seg: Dict[str, Any],
+    ref: _DraftVideoSegRef,
+    sub_clips: Sequence[XmlVideoClip],
+    materials: Dict[str, Any],
+    videos_list: List[Dict[str, Any]],
+    mat_lookup: Dict[str, Tuple[str, Dict[str, Any]]],
+    orig_draft_dir: Path,
+    new_draft_dir: Path,
+    fps: float,
+    unit: str,
+    copy_media: bool,
+    copied_cache: Dict[str, str],
+    reset_transform: bool,
+    meta_items: List[Dict[str, Any]],
+    meta_by_local_id: Dict[str, Dict[str, Any]],
+    new_local_ids: List[str],
+    warnings: List[str],
+    *,
+    probe_cache: MediaProbeCache,
+    relink_dirs: Sequence[str] = (),
+    exclude_names: Sequence[str] = (),
+    mute_segment: bool = True,
+    keep_transition: bool = True,
+) -> Optional[Dict[str, Any]]:
+    """Re-synthesize an editable graded Jianying compound clip (materials['drafts'] + subdraft/) in place of flattening."""
+    drafts_list: List[Dict[str, Any]] = materials.setdefault("drafts", [])
+    drafts_by_id = {str(d["id"]): d for d in drafts_list if isinstance(d, dict) and "id" in d}
+    orig_extra = list(template_seg.get("extra_material_refs") or [])
+    orig_draft_ref_id = next((str(r) for r in orig_extra if str(r) in drafts_by_id), None)
+    if orig_draft_ref_id is None:
+        return None
+    orig_draft_entry = drafts_by_id[orig_draft_ref_id]
+    orig_inner = orig_draft_entry.get("draft")
+    if not isinstance(orig_inner, dict):
+        return None
+    has_inner_videos = any(
+        str(tr.get("type") or "") == "video" and bool(tr.get("segments"))
+        for tr in (orig_inner.get("tracks") or [])
+    )
+    if not has_inner_videos:
+        return None
+
+    new_draft_entry = copy.deepcopy(orig_draft_entry)
+    new_draft_ref_id = str(uuid.uuid4()).upper()
+    new_sub_id = str(uuid.uuid4()).upper()
+    new_comb_id = str(uuid.uuid4()).upper()
+    orig_sub_id = str(orig_inner.get("id") or "")
+
+    new_draft_entry["id"] = new_draft_ref_id
+    if "combination_id" in new_draft_entry:
+        new_draft_entry["combination_id"] = new_comb_id
+    new_inner: Dict[str, Any] = new_draft_entry["draft"]
+    new_inner["id"] = new_sub_id
+    new_draft_entry["draft_file_path"] = f"{DRAFT_PLACEHOLDER_PREFIX}/subdraft/{new_sub_id}/draft_content.json"
+    new_draft_entry["draft_cover_path"] = f"{DRAFT_PLACEHOLDER_PREFIX}/subdraft/{new_sub_id}/draft_cover.jpg"
+    new_draft_entry["draft_config_path"] = f"{DRAFT_PLACEHOLDER_PREFIX}/subdraft/{new_sub_id}/sub_draft_config.json"
+
+    inner_fps, inner_unit, inner_refs = _collect_draft_video_segments(
+        new_inner, str(orig_draft_dir), probe_cache, relink_dirs=relink_dirs
+    )
+    if not inner_refs:
+        return None
+
+    wrap_spd = float(ref.seg.get("speed") or 1.0)
+    if wrap_spd <= 0:
+        wrap_spd = 1.0
+    min_track = min(c.track_index for c in sub_clips)
+    projected_clips: List[XmlVideoClip] = []
+    for xc in sub_clips:
+        loc_s_us = max(0, ref.orig_in_us + int(round((xc.timeline_start_us - ref.tl_start_us) * wrap_spd)))
+        loc_e_us = max(loc_s_us + 1, ref.orig_in_us + int(round((xc.timeline_end_us - ref.tl_start_us) * wrap_spd)))
+        proj_c = copy.copy(xc)
+        proj_c.track_index = xc.track_index - min_track
+        proj_c.timeline_start_us = loc_s_us
+        proj_c.timeline_end_us = loc_e_us
+        proj_c.timeline_start_frame = _us_to_frames(loc_s_us, inner_fps)
+        proj_c.timeline_end_frame = _us_to_frames(loc_e_us, inner_fps)
+        if abs(wrap_spd - 1.0) > 1e-3:
+            proj_c.speed_ratio = max(0.01, xc.speed_ratio / wrap_spd)
+        projected_clips.append(proj_c)
+
+    inner_xml_tl = XmlTimeline(
+        name=str(new_inner.get("name") or ref.orig_name),
+        fps=inner_fps,
+        timebase=max(1, int(round(inner_fps))),
+        ntsc=False,
+        width=int((new_inner.get("canvas_config") or {}).get("width") or 1920),
+        height=int((new_inner.get("canvas_config") or {}).get("height") or 1080),
+        duration_frames=max((c.timeline_end_frame for c in projected_clips), default=0),
+        clips=projected_clips,
+    )
+    inner_matches, inner_comp_matches = _match_segments_to_xml(
+        inner_refs, inner_xml_tl, exclude_names=exclude_names
+    )
+    if not inner_matches and not inner_comp_matches:
+        return None
+
+    _apply_stacked_relink(
+        raw=new_inner,
+        orig_draft_dir=orig_draft_dir,
+        new_draft_dir=new_draft_dir,
+        refs=inner_refs,
+        matches=inner_matches,
+        compound_matches=inner_comp_matches,
+        fps=inner_fps,
+        unit=inner_unit,
+        copy_media=copy_media,
+        reset_transform=reset_transform,
+        meta_items=meta_items,
+        meta_by_local_id=meta_by_local_id,
+        warnings=warnings,
+        probe_cache=probe_cache,
+        relink_dirs=relink_dirs,
+        exclude_names=exclude_names,
+        copied_cache=copied_cache,
+        new_local_ids_out=new_local_ids,
+    )
+
+    drafts_list.append(new_draft_entry)
+    mat_lookup[new_draft_ref_id] = ("drafts", new_draft_entry)
+
+    # Write subdraft/<new_sub_id>/ files on disk (plaintext JSON, matching Jianying 12.x)
+    sub_dir = new_draft_dir / "subdraft" / new_sub_id
+    sub_dir.mkdir(parents=True, exist_ok=True)
+    write_json_file(sub_dir / "draft_content.json", new_inner, encrypt=False)
+
+    orig_sub_dir = orig_draft_dir / "subdraft" / orig_sub_id if orig_sub_id else None
+    sub_cfg: Dict[str, Any] = {
+        "audio_path": "",
+        "cover_height": 240,
+        "cover_path": "draft_cover.jpg",
+        "cover_width": 320,
+        "create_time": int(time.time()),
+        "draft_json_file": "draft_content.json",
+        "id": new_sub_id,
+        "import_time_ms": int(time.time() * 1000),
+        "is_from_multi_timeline": False,
+        "is_from_sub_draft": True,
+        "material_color_tag": "",
+        "name": str(new_inner.get("name") or ref.orig_name),
+        "project_id": new_sub_id,
+        "rough_cut_duration": int(new_inner.get("duration") or ref.orig_dur_us),
+        "rough_cut_start": 0,
+        "source": "timeline",
+        "type": "video",
+    }
+    if orig_sub_dir and (orig_sub_dir / "sub_draft_config.json").is_file():
+        try:
+            loaded_cfg = json.loads((orig_sub_dir / "sub_draft_config.json").read_text(encoding="utf-8-sig"))
+            if isinstance(loaded_cfg, dict):
+                sub_cfg.update(loaded_cfg)
+                sub_cfg["id"] = new_sub_id
+                sub_cfg["project_id"] = new_sub_id
+        except Exception:
+            pass
+    write_json_file(sub_dir / "sub_draft_config.json", sub_cfg, encrypt=False)
+    if orig_sub_dir and (orig_sub_dir / "draft_cover.jpg").is_file():
+        _fast_copy_file(orig_sub_dir / "draft_cover.jpg", sub_dir / "draft_cover.jpg")
+
+    comp_seg = copy.deepcopy(template_seg)
+    comp_seg["id"] = str(uuid.uuid4()).upper()
+    if "track_attribute" in comp_seg:
+        cleared = int(comp_seg.get("track_attribute") or 0) & ~2
+        if cleared == 0:
+            comp_seg.pop("track_attribute", None)
+        else:
+            comp_seg["track_attribute"] = cleared
+    if mute_segment:
+        comp_seg["volume"] = 0.0
+
+    excl = ("drafts",) if keep_transition else ("drafts", "transitions")
+    new_extra = _clone_extra_material_refs(orig_extra, materials, mat_lookup, {}, exclude_buckets=excl)
+    comp_seg["extra_material_refs"] = [new_draft_ref_id] + new_extra
+    if "common_keyframes" in comp_seg:
+        comp_seg["common_keyframes"] = _clone_visual_keyframes(comp_seg.get("common_keyframes"))
+
+    cloned_mat = _clone_video_material(ref.mat, videos_list, meta_items, meta_by_local_id, new_local_ids)
+    # Clear any stale pre-rendered Resources/combination/*_video.mp4 so Jianying renders the updated compound live
+    cloned_mat["path"] = ""
+    comp_seg["material_id"] = cloned_mat["id"]
+    return comp_seg
+
+
 def _apply_stacked_relink(
     raw: Dict[str, Any],
     orig_draft_dir: Path,
     new_draft_dir: Path,
     refs: List[_DraftVideoSegRef],
     matches: Dict[int, Tuple[XmlVideoClip, float]],
+    compound_matches: Dict[int, List[XmlVideoClip]],
+    fps: float,
     unit: str,
     copy_media: bool,
     reset_transform: bool,
     meta_items: List[Dict[str, Any]],
     meta_by_local_id: Dict[str, Dict[str, Any]],
     warnings: List[str],
+    *,
+    probe_cache: Optional[MediaProbeCache] = None,
+    relink_dirs: Sequence[str] = (),
+    exclude_names: Sequence[str] = (),
+    copied_cache: Optional[Dict[str, str]] = None,
+    new_local_ids_out: Optional[List[str]] = None,
 ) -> Tuple[int, List[str]]:
-    """Stack cloned graded video tracks right above each matched original video track.
+    """Stack graded video tracks right above each matched original video track.
 
-    Original matched tracks are hidden (attribute |= 2, track_attribute |= 2) with all
-    audio/effects/keyframes untouched. Interleaved unmatched video tracks stay untouched
-    at their exact relative layer order (e.g. V1 < V1_graded < V2 < V2_graded < V3_logo).
+    - Upper `V* 调色回批` tracks ONLY contain matched graded clips (no unmatched/offline
+      placeholders on graded tracks).
+    - If every segment on an original track matched, that track's eye is hidden (`attribute |= 2`).
+    - If an original track mixes matched and unmatched segments (e.g. logos, excluded overlays,
+      or ungraded compound clips), the original track stays visible so unmatched items remain
+      100% untouched & editable, while only matched original segments have their video hidden
+      (`clip.alpha = 0.0`, preserving all audio/effects/keyframes).
+    - Compound clips containing graded footage are re-synthesized as real editable compound clips
+      (`materials['drafts']` + `subdraft/<id>/`).
     """
     materials = raw.setdefault("materials", {})
     videos_list: List[Dict[str, Any]] = materials.setdefault("videos", [])
     mat_lookup = _build_material_id_lookup(materials)
-    copied_cache: Dict[str, str] = {}
-    new_local_ids: List[str] = []
+    if copied_cache is None:
+        copied_cache = {}
+    new_local_ids: List[str] = new_local_ids_out if new_local_ids_out is not None else []
+    if probe_cache is None:
+        probe_cache = MediaProbeCache(enable_probe=False)
 
     raw_tracks: List[Dict[str, Any]] = raw.get("tracks") or []
     refs_by_track_raw: Dict[int, Dict[int, Tuple[int, _DraftVideoSegRef]]] = {}
@@ -741,7 +1300,10 @@ def _apply_stacked_relink(
     orig_video_entries.sort(key=lambda item: (item[0], item[1]))
 
     old_max_v_ri = max((item[0] for item in orig_video_entries), default=-1)
-    matched_raw_tracks = {refs[idx].track_idx_raw for idx in matches}
+    matched_raw_tracks = (
+        {refs[idx].track_idx_raw for idx in matches}
+        | {refs[idx].track_idx_raw for idx in compound_matches}
+    )
 
     new_video_tracks: List[Dict[str, Any]] = []
     next_ri = 0
@@ -756,12 +1318,20 @@ def _apply_stacked_relink(
         if raw_t_idx not in matched_raw_tracks:
             continue
 
-        # Hide original video track eye while preserving audio & advanced audio effects
-        _hide_original_video_track(orig_tr)
-
+        orig_segs = orig_tr.get("segments") or []
         seg_map = refs_by_track_raw.get(raw_t_idx, {})
-        for _, ref in seg_map.values():
-            seg_vol = float(ref.seg.get("volume", 1.0))
+        matched_seg_indices = {
+            s_idx
+            for s_idx, (r_idx, _) in seg_map.items()
+            if r_idx in matches or r_idx in compound_matches
+        }
+        all_segs_matched = len(orig_segs) > 0 and len(matched_seg_indices) == len(orig_segs)
+
+        for s_idx, (_, ref) in seg_map.items():
+            if s_idx not in matched_seg_indices:
+                continue
+            vol_raw = ref.seg.get("volume")
+            seg_vol = 1.0 if vol_raw is None else float(vol_raw)
             seg_mute = bool(ref.seg.get("mute", False))
             if ref.orig_has_audio and (not seg_mute) and seg_vol > 1e-4:
                 is_bundled = ref.orig_path.startswith("##_draftpath_placeholder_") or (
@@ -770,7 +1340,7 @@ def _apply_stacked_relink(
                 if not is_bundled:
                     external_audio_count += 1
 
-        # Clone track immediately above its original track to preserve multi-track occlusion
+        # Clone track metadata before hiding original track/segments so graded segments start clean
         graded_tr = copy.deepcopy(orig_tr)
         graded_tr["id"] = str(uuid.uuid4()).upper()
         graded_tr["is_default_name"] = False
@@ -778,9 +1348,110 @@ def _apply_stacked_relink(
         graded_tr["flag"] = 2
         graded_tr["attribute"] = int(graded_tr.get("attribute") or 0) & ~2
 
+        # Hide original matched video without affecting unmatched clips or audio/effects
+        if all_segs_matched:
+            _hide_original_video_track(orig_tr)
+        else:
+            for s_idx in matched_seg_indices:
+                if 0 <= s_idx < len(orig_segs) and s_idx in seg_map:
+                    _hide_matched_original_segment(orig_segs[s_idx], seg_map[s_idx][1])
+
         id_remap: Dict[str, str] = {}
         cloned_segs = graded_tr.get("segments") or []
+        new_cloned_segs: List[Dict[str, Any]] = []
         for seg_idx, cloned_seg in enumerate(cloned_segs):
+            ref_pair = seg_map.get(seg_idx)
+            if ref_pair is None:
+                continue
+            ref_global_idx, ref = ref_pair
+            next_is_matched = (seg_idx + 1) in matched_seg_indices
+
+            if ref_global_idx in compound_matches:
+                sub_clips = compound_matches[ref_global_idx]
+                if ref.is_compound:
+                    rebuilt_comp = _relink_compound_clip_editable(
+                        template_seg=cloned_seg,
+                        ref=ref,
+                        sub_clips=sub_clips,
+                        materials=materials,
+                        videos_list=videos_list,
+                        mat_lookup=mat_lookup,
+                        orig_draft_dir=orig_draft_dir,
+                        new_draft_dir=new_draft_dir,
+                        fps=fps,
+                        unit=unit,
+                        copy_media=copy_media,
+                        copied_cache=copied_cache,
+                        reset_transform=reset_transform,
+                        meta_items=meta_items,
+                        meta_by_local_id=meta_by_local_id,
+                        new_local_ids=new_local_ids,
+                        warnings=warnings,
+                        probe_cache=probe_cache,
+                        relink_dirs=relink_dirs,
+                        exclude_names=exclude_names,
+                        mute_segment=True,
+                        keep_transition=next_is_matched,
+                    )
+                    if rebuilt_comp is not None:
+                        new_cloned_segs.append(rebuilt_comp)
+                        continue
+                expanded = _build_expanded_graded_segments(
+                    template_seg=cloned_seg,
+                    ref=ref,
+                    sub_clips=sub_clips,
+                    materials=materials,
+                    videos_list=videos_list,
+                    mat_lookup=mat_lookup,
+                    unit=unit,
+                    new_draft_dir=new_draft_dir,
+                    copy_media=copy_media,
+                    copied_cache=copied_cache,
+                    reset_transform=reset_transform,
+                    meta_items=meta_items,
+                    meta_by_local_id=meta_by_local_id,
+                    new_local_ids=new_local_ids,
+                    warnings=warnings,
+                    mute_segment=True,
+                )
+                new_cloned_segs.extend(expanded)
+                continue
+
+            match_pair = matches.get(ref_global_idx)
+            if match_pair is None:
+                # Unmatched segment stays visible & untouched on orig_tr; do NOT leave offline placeholder on graded_tr
+                continue
+
+            xc, _ = match_pair
+            if ref.is_compound:
+                rebuilt_comp = _relink_compound_clip_editable(
+                    template_seg=cloned_seg,
+                    ref=ref,
+                    sub_clips=[xc],
+                    materials=materials,
+                    videos_list=videos_list,
+                    mat_lookup=mat_lookup,
+                    orig_draft_dir=orig_draft_dir,
+                    new_draft_dir=new_draft_dir,
+                    fps=fps,
+                    unit=unit,
+                    copy_media=copy_media,
+                    copied_cache=copied_cache,
+                    reset_transform=reset_transform,
+                    meta_items=meta_items,
+                    meta_by_local_id=meta_by_local_id,
+                    new_local_ids=new_local_ids,
+                    warnings=warnings,
+                    probe_cache=probe_cache,
+                    relink_dirs=relink_dirs,
+                    exclude_names=exclude_names,
+                    mute_segment=True,
+                    keep_transition=next_is_matched,
+                )
+                if rebuilt_comp is not None:
+                    new_cloned_segs.append(rebuilt_comp)
+                    continue
+
             cloned_seg["id"] = str(uuid.uuid4()).upper()
             if "track_attribute" in cloned_seg:
                 cleared = int(cloned_seg.get("track_attribute") or 0) & ~2
@@ -793,27 +1464,28 @@ def _apply_stacked_relink(
 
             orig_extra = cloned_seg.get("extra_material_refs") or []
             if orig_extra:
+                excl_buckets: List[str] = []
+                if ref.is_compound:
+                    excl_buckets.append("drafts")
+                if not next_is_matched:
+                    excl_buckets.append("transitions")
                 cloned_seg["extra_material_refs"] = _clone_extra_material_refs(
-                    orig_extra, materials, mat_lookup, id_remap
+                    orig_extra,
+                    materials,
+                    mat_lookup,
+                    id_remap,
+                    exclude_buckets=tuple(excl_buckets),
                 )
             if "common_keyframes" in cloned_seg:
                 cloned_seg["common_keyframes"] = _clone_visual_keyframes(
                     cloned_seg.get("common_keyframes")
                 )
 
-            ref_pair = seg_map.get(seg_idx)
-            if ref_pair is None:
-                continue
-            ref_global_idx, ref = ref_pair
-            match_pair = matches.get(ref_global_idx)
-            if match_pair is None:
-                # Unmatched item (e.g. PNG LOGO on same track) stays visible using original material
-                continue
-
-            xc, _ = match_pair
             cloned_mat = _clone_video_material(
                 ref.mat, videos_list, meta_items, meta_by_local_id, new_local_ids
             )
+            if ref.is_compound:
+                cloned_mat["type"] = "video"
             cloned_seg["material_id"] = cloned_mat["id"]
             stored_path = _stage_graded_media_path(xc, new_draft_dir, copy_media, copied_cache)
             _patch_segment_for_graded_clip(
@@ -826,7 +1498,15 @@ def _apply_stacked_relink(
                 reset_transform,
                 meta_by_local_id,
                 warnings,
+                ref_tl_start_us=ref.tl_start_us,
+                ref_orig_dur_us=ref.orig_dur_us,
+                ref_orig_in_frame=ref.orig_in_frame,
+                ref_orig_tc_frame=ref.orig_tc_frame,
+                fps=fps,
             )
+            new_cloned_segs.append(cloned_seg)
+
+        graded_tr["segments"] = new_cloned_segs
 
         _apply_track_render_index(graded_tr, next_ri, is_overlay=True)
         new_video_tracks.append(graded_tr)
@@ -871,6 +1551,7 @@ def relink_graded_xml_to_draft(
     preserve_audio: bool = True,
     copy_media: bool = True,
     relink_mode: str = "stack",
+    exclude_names: Sequence[str] = (),
 ) -> Dict[str, Any]:
     """Clone an existing Jianying draft and apply graded FCP7 XML clips.
 
@@ -901,8 +1582,8 @@ def relink_graded_xml_to_draft(
     xml_tl = import_fcp7_xml(Path(xml_path), probe_media=probe_media, relink_dirs=relink_dirs)
 
     probe_cache = MediaProbeCache(enable_probe=probe_media)
-    fps, unit, refs = _collect_draft_video_segments(raw, str(orig_draft_dir), probe_cache)
-    matches = _match_segments_to_xml(refs, xml_tl)
+    fps, unit, refs = _collect_draft_video_segments(raw, str(orig_draft_dir), probe_cache, relink_dirs=relink_dirs)
+    matches, compound_matches = _match_segments_to_xml(refs, xml_tl, exclude_names=exclude_names)
     preview = _build_preview_dict(
         loaded.draft_name,
         orig_draft_dir,
@@ -910,6 +1591,7 @@ def relink_graded_xml_to_draft(
         xml_tl,
         refs,
         matches,
+        compound_matches,
         preserve_audio=preserve_audio,
     )
 
@@ -924,6 +1606,7 @@ def relink_graded_xml_to_draft(
         orig_draft_dir,
         new_draft_dir,
         ignore=shutil.ignore_patterns("jydecrypt_manifest.json", ".DS_Store"),
+        copy_function=_fast_copy_file,
     )
 
     materials = raw.setdefault("materials", {})
@@ -955,15 +1638,45 @@ def relink_graded_xml_to_draft(
             new_draft_dir=new_draft_dir,
             refs=refs,
             matches=matches,
+            compound_matches=compound_matches,
+            fps=fps,
             unit=unit,
             copy_media=copy_media,
             reset_transform=reset_transform,
             meta_items=meta_items,
             meta_by_local_id=meta_by_local_id,
             warnings=warnings,
+            probe_cache=probe_cache,
+            relink_dirs=relink_dirs,
+            exclude_names=exclude_names,
+            copied_cache=copied_cache,
         )
     else:
+        mat_lookup = _build_material_id_lookup(materials)
+        replace_expansions: Dict[Tuple[int, int], List[Dict[str, Any]]] = {}
         for idx, ref in enumerate(refs):
+            if idx in compound_matches:
+                expanded = _build_expanded_graded_segments(
+                    template_seg=ref.seg,
+                    ref=ref,
+                    sub_clips=compound_matches[idx],
+                    materials=materials,
+                    videos_list=videos_list,
+                    mat_lookup=mat_lookup,
+                    unit=unit,
+                    new_draft_dir=new_draft_dir,
+                    copy_media=copy_media,
+                    copied_cache=copied_cache,
+                    reset_transform=reset_transform,
+                    meta_items=meta_items,
+                    meta_by_local_id=meta_by_local_id,
+                    new_local_ids=new_local_ids,
+                    warnings=warnings,
+                    mute_segment=False,
+                )
+                replace_expansions[(ref.track_idx_raw, ref.seg_idx_raw)] = expanded
+                continue
+
             pair = matches.get(idx)
             if pair is None:
                 continue
@@ -977,6 +1690,17 @@ def relink_graded_xml_to_draft(
                 ref.seg["material_id"] = target_mat["id"]
             else:
                 target_mat = ref.mat
+
+            if ref.is_compound:
+                target_mat["type"] = "video"
+                drafts_ids = {
+                    str(d["id"])
+                    for d in (materials.get("drafts") or [])
+                    if isinstance(d, dict) and "id" in d
+                }
+                ref.seg["extra_material_refs"] = [
+                    r for r in (ref.seg.get("extra_material_refs") or []) if str(r) not in drafts_ids
+                ]
 
             stored_path = _stage_graded_media_path(xc, new_draft_dir, copy_media, copied_cache)
 
@@ -1029,7 +1753,28 @@ def relink_graded_xml_to_draft(
                 reset_transform,
                 meta_by_local_id,
                 warnings,
+                ref_tl_start_us=ref.tl_start_us,
+                ref_orig_dur_us=ref.orig_dur_us,
+                ref_orig_in_frame=ref.orig_in_frame,
+                ref_orig_tc_frame=ref.orig_tc_frame,
+                fps=fps,
             )
+
+        if replace_expansions:
+            tracks_list = raw.get("tracks") or []
+            by_track: Dict[int, Dict[int, List[Dict[str, Any]]]] = {}
+            for (t_idx, s_idx), exp_segs in replace_expansions.items():
+                by_track.setdefault(t_idx, {})[s_idx] = exp_segs
+            for t_idx, seg_repls in by_track.items():
+                tr = tracks_list[t_idx]
+                old_segs = tr.get("segments") or []
+                rebuilt: List[Dict[str, Any]] = []
+                for s_idx, s in enumerate(old_segs):
+                    if s_idx in seg_repls:
+                        rebuilt.extend(seg_repls[s_idx])
+                    else:
+                        rebuilt.append(s)
+                tr["segments"] = rebuilt
 
         if preserved_audio_segments:
             raw.setdefault("tracks", []).append(
@@ -1085,6 +1830,8 @@ def relink_graded_xml_to_draft(
         "matched_count": preview["matched_count"],
         "unmatched_count": preview["unmatched_count"],
         "online_count": preview["online_count"],
+        "compound_expanded_count": preview["compound_expanded_count"],
+        "expanded_subclips_count": preview["expanded_subclips_count"],
         "audio_preserved_count": len(preserved_audio_segments),
         "warnings": warnings,
     }

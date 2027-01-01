@@ -41,11 +41,31 @@ final class AppViewModel: ObservableObject {
     @Published var errorMessage: String?
     @Published var exportResult: ConvertResponse?
     @Published var isDropTargeted: Bool = false
+    @Published var missingMediaTypeFilter: String = "all"
+    @Published var missingMediaExpanded: Bool = true
+    @Published var copiedMissingMediaKey: String? = nil
+
+    private let initialDraftArg: String?
 
     init() {
         let movies = FileManager.default.urls(for: .moviesDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Movies")
         self.outputDir = movies.appendingPathComponent("Capcut2DaVinci Exports").path
+
+        let args = ProcessInfo.processInfo.arguments
+        var draftArg: String? = nil
+        var relinkArg: String = ""
+        for idx in 0..<args.count {
+            if args[idx] == "--draft", idx + 1 < args.count {
+                draftArg = args[idx + 1]
+            } else if args[idx] == "--relink-dir", idx + 1 < args.count {
+                relinkArg = args[idx + 1]
+            }
+        }
+        self.initialDraftArg = draftArg
+        if !relinkArg.isEmpty, FileManager.default.fileExists(atPath: relinkArg) {
+            self.relinkDir = relinkArg
+        }
     }
 
     var activeTimeline: TimelineModel? {
@@ -83,9 +103,27 @@ final class AppViewModel: ObservableObject {
         do {
             let list = try await ConverterService.shared.listDrafts()
             drafts = list
-            if selectedDraftPath == nil, let first = list.first {
-                selectedDraftPath = first.path
-                await inspectDraft(at: first.path)
+            if selectedDraftPath == nil {
+                if let argPath = initialDraftArg, FileManager.default.fileExists(atPath: argPath) {
+                    let url = URL(fileURLWithPath: argPath)
+                    if !drafts.contains(where: { $0.path == url.path }) {
+                        let entry = DraftSummary(
+                            name: url.lastPathComponent,
+                            path: url.path,
+                            encrypted: false,
+                            app: url.path.contains("CapCut") ? "CapCut" : "JianyingPro",
+                            coverPath: url.appendingPathComponent("draft_cover.jpg").path,
+                            modifiedTs: Date().timeIntervalSince1970
+                        )
+                        drafts.insert(entry, at: 0)
+                    }
+                    selectedDraftPath = url.path
+                    relinkNewDraftName = "\(url.lastPathComponent)_调色回批"
+                    await inspectDraft(at: url.path)
+                } else if let first = list.first {
+                    selectedDraftPath = first.path
+                    await inspectDraft(at: first.path)
+                }
             }
         } catch {
             errorMessage = error.localizedDescription
@@ -115,6 +153,7 @@ final class AppViewModel: ObservableObject {
         exportResult = nil
         selectedSegment = nil
         selectedSubtitle = nil
+        missingMediaTypeFilter = "all"
         defer { isInspecting = false }
 
         do {

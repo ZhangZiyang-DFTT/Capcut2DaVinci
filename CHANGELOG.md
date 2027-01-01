@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.4] - 2027-01-01
+
+### Added
+- **Recursive compound-clip flattening** (`Jianying -> Resolve`) so nested Jianying compound clips (`materials.drafts` / `subdraft/`) expand cleanly into real DaVinci Resolve tracks while inheriting wrapper transforms, crops, speed, and opacity fades.
+- **Editable compound-clip re-synthesis** (`Resolve -> Jianying` round-trip): when graded clips belong to an original Jianying compound clip, `draft_relinker.py` now clones `materials.drafts` + writes `subdraft/<id>/draft_content.json` and `sub_draft_config.json`, relinks graded tracks recursively inside the compound, and clears stale `Resources/combination/*_video.mp4` caches so double-clicking in Jianying opens a fully editable compound clip.
+- **True variable speed ramps in FCP7 XML**: converts Jianying `curve_speed.speed_points` into analytic FCP7 `<variablespeed>1</variablespeed>` + `<graphdict>` keyframes, and evaluates `<graphdict>` back during round-trip XML import.
+- **Video fade-in/out & effect-track markers**: maps Jianying `渐显/淡入/渐隐/淡出` `material_animations` to real `Opacity` keyframes (`<value>` + `<keyframe>`), maps `泛白` to white `Dip to Color Dissolve`, and merges unrepresented Jianying `effect` / `filter` / `adjust` / `sticker` ranges into color-coded timeline markers.
+- **Exclude clip filter (`--exclude`)** in `preview-relink` / `relink-xml` CLI and Python API to keep specific clips (e.g. chroma-keyed overlays) untouched on original tracks.
+- **SMPTE timecode frame-exact fine alignment** & **handle-based head-offset compensation** in graded round-trip relinking (auto-compensates small cut shifts within handle extents and resolves ±1–2 frame retime quantization to 0-frame accuracy).
+- **APFS Copy-on-Write (`cp -c`) instant cloning** on macOS when staging graded clips into `Resources/local/` on the same APFS volume.
+- **Human-readable Missing Media table** in the SwiftUI GUI replacing raw warning dumps with filterable, copyable media diagnostics.
+
+### Fixed
+- **Clean stacked graded tracks**: upper `V* 调色回批` tracks now contain *only* matched graded clips (no unmatched/offline placeholders). Tracks with unmatched items keep their eye on while hiding only matched bottom segments (`clip.alpha = 0.0`, preserving all audio/effects).
+- **Stale pre-rendered proxy caches**: clears `video_algorithm` (e.g. optical-flow `ComplementFrame` `.mp4` in `Resources/videoAlg/`), `stable`, `matting`, and `intensifies_path` on graded materials so Jianying always renders the new graded footage instead of old proxy caches.
+- **Keyframe coordinate shift on handled clips**: automatically shifts Jianying `common_keyframes` `time_offset` (source-media coordinates) by `new_src_start - orig_src_start` so split-screen and motion animations stay locked after round-trip relinking.
+- **Disabled clip filtering**: FCP7 XML importer now skips disabled `<track>` and `<clipitem>` (`<enabled>FALSE</enabled>`) elements exported by DaVinci Resolve.
+- **FCP7 XML aspect-ratio & split-screen alignment**: fixed `<center><horiz>` / `<center><vert>` coordinate basis for mismatched clip/timeline aspect ratios (e.g. 16:9 clips on 4:3 timelines) and added split-screen `scale_y` crop tightening.
+- **AAF exporter parity**: upgraded to single-slot `NestedScope` multi-track video (zero Resolve import popups), fixed `Motion Control` `SpeedRatio` + inner `SourceClip.length` retiming, fixed standard SMPTE `Video Crop` AUIDs, and upgraded to `Avid Video Dissolve` / `Avid Dip To Color` / `Avid Audio Dissolve`.
+
 ## [0.4.0] - 2026-12-28
 
 ### Added

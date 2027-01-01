@@ -215,7 +215,7 @@ class TestRoundTripGradedRelink(unittest.TestCase):
             <name>002_shot2_graded.mov</name>
             <rate><timebase>24</timebase><ntsc>FALSE</ntsc></rate>
             <start>-1</start><end>144</end>
-            <in>24</in><out>96</out>
+            <in>12</in><out>84</out>
             <file id="f2">
               <name>002_shot2_graded.mov</name>
               <pathurl>file://{g2.as_posix()}</pathurl>
@@ -515,10 +515,16 @@ class TestRoundTripGradedRelink(unittest.TestCase):
             self.assertEqual([t["type"] for t in tracks], ["video", "video", "video", "video", "video", "effect", "text"])
 
             t_v1, t_v1g, t_v2, t_v2g, t_v3, t_fx, t_txt = tracks
-            # Original V1 & V2 hidden (attribute |= 2, track_attribute |= 2); V3 untouched & visible
+            # Original V1 fully matched -> whole track hidden (attribute |= 2);
+            # Original V2 partially matched (has unmatched PNG logo) -> track stays visible, only matched seg hidden via alpha=0.0;
+            # Original V3 untouched & visible
             self.assertEqual(t_v1.get("attribute"), 2)
             self.assertEqual(t_v1["segments"][0].get("track_attribute"), 2)
-            self.assertEqual(t_v2.get("attribute"), 2)
+            self.assertEqual(t_v2.get("attribute", 0), 0)
+            self.assertEqual(t_v2["segments"][0]["clip"]["alpha"], 0.0)
+            self.assertEqual(t_v2["segments"][0].get("visible"), False)  # no audio -> also disabled
+            self.assertEqual(t_v2["segments"][1]["material_id"], "m-logo")
+            self.assertNotEqual(t_v2["segments"][1].get("visible"), False)
             self.assertEqual(t_v3.get("attribute", 0), 0)
 
             # Strict interleaved render_index order: 0 < 1 < 2 < 3 < 4 < fx < txt
@@ -548,10 +554,9 @@ class TestRoundTripGradedRelink(unittest.TestCase):
             # V1 second shot has 2s (48f) handle -> source_timerange.start == 2_000_000 us
             self.assertEqual(t_v1g["segments"][1]["source_timerange"]["start"], 2_000_000)
 
-            # V2 graded track retains unmatched PNG logo segment (muted) so hiding V2 never drops it
-            self.assertEqual(len(t_v2g["segments"]), 2)
-            self.assertEqual(t_v2g["segments"][1]["material_id"], "m-logo")
-            self.assertEqual(t_v2g["segments"][1]["volume"], 0.0)
+            # V2 graded track ONLY contains matched graded clip (no unmatched/offline PNG logo placeholder!)
+            self.assertEqual(len(t_v2g["segments"]), 1)
+            self.assertEqual(t_v2g["segments"][0]["volume"], 0.0)
 
             # Unique track IDs and segment IDs across the whole timeline
             all_tr_ids = [t["id"] for t in tracks]
@@ -568,6 +573,497 @@ class TestRoundTripGradedRelink(unittest.TestCase):
             mats = {m["id"]: m for m in out_info["materials"]["videos"]}
             self.assertTrue(mats[g_s1["material_id"]]["path"].startswith("##_draftpath_placeholder_"))
             self.assertIn("/Resources/local/", mats[g_s1["material_id"]]["path"])
+
+    def test_compound_clip_1_to_many_stacked_relink(self) -> None:
+        if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
+            self.skipTest("ffmpeg/ffprobe not installed")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            draft_dir = root / "CompoundDraft"
+            tl_id = "TL-COMP-001"
+            tl_dir = draft_dir / "Timelines" / tl_id
+            tl_dir.mkdir(parents=True)
+
+            draft_info = {
+                "id": tl_id,
+                "fps": 24.0,
+                "duration": 6_000_000,
+                "canvas_config": {"width": 1920, "height": 1080},
+                "materials": {
+                    "videos": [
+                        {"id": "m-normal", "local_material_id": "loc-n", "type": "video", "path": "/Old/n.mov", "material_name": "n.mov", "duration": 6_000_000, "width": 1920, "height": 1080, "has_audio": False},
+                        {"id": "m-comp", "local_material_id": "loc-c", "type": "combination", "path": "/Old/combo.mp4", "material_name": "复合片段3", "duration": 4_000_000, "width": 1920, "height": 1080, "has_audio": True},
+                    ],
+                    "drafts": [
+                        {"id": "draft-comp-3", "name": "复合片段3", "draft": {"id": "SUB", "tracks": []}},
+                    ],
+                },
+                "tracks": [
+                    {
+                        "id": "tr-v1",
+                        "type": "video",
+                        "is_default_name": True,
+                        "segments": [
+                            {
+                                "id": "seg-n",
+                                "material_id": "m-normal",
+                                "source_timerange": {"start": 0, "duration": 2_000_000},
+                                "target_timerange": {"start": 0, "duration": 2_000_000},
+                                "volume": 1.0,
+                            },
+                            {
+                                "id": "seg-comp",
+                                "material_id": "m-comp",
+                                "source_timerange": {"start": 0, "duration": 4_000_000},
+                                "target_timerange": {"start": 2_000_000, "duration": 4_000_000},
+                                "volume": 0.9,
+                                "extra_material_refs": ["draft-comp-3"],
+                            },
+                        ],
+                    }
+                ],
+            }
+            draft_meta = {
+                "draft_id": "COMP-ORIG-ID",
+                "draft_name": "CompoundDraft",
+                "draft_fold_path": str(draft_dir),
+                "draft_root_path": str(root),
+                "draft_materials": [{"type": 0, "value": []}],
+            }
+            vs_json = {"draft_materials": [], "draft_virtual_store": [{"type": 0, "value": []}, {"type": 1, "value": []}, {"type": 2, "value": []}]}
+            proj_json = {"main_timeline_id": tl_id, "timelines": [{"id": tl_id, "name": "时间线01"}]}
+
+            for p in (
+                draft_dir / "draft_info.json",
+                draft_dir / "draft_info.json.bak",
+                draft_dir / "template-2.tmp",
+                tl_dir / "draft_info.json",
+                tl_dir / "draft_info.json.bak",
+                tl_dir / "template-2.tmp",
+            ):
+                p.write_text(json.dumps(draft_info, ensure_ascii=False), encoding="utf-8")
+            (draft_dir / "draft_meta_info.json").write_text(json.dumps(draft_meta, ensure_ascii=False), encoding="utf-8")
+            (draft_dir / "draft_virtual_store.json").write_text(json.dumps(vs_json, ensure_ascii=False), encoding="utf-8")
+            (draft_dir / "Timelines" / "project.json").write_text(json.dumps(proj_json, ensure_ascii=False), encoding="utf-8")
+
+            graded_dir = root / "Graded"
+            graded_dir.mkdir()
+            g_n = graded_dir / "001_n_graded.mov"
+            g_c1 = graded_dir / "002_comp_sub1_graded.mov"
+            g_c2 = graded_dir / "003_comp_sub2_graded.mov"
+            for clip_path, color in ((g_n, "red"), (g_c1, "green"), (g_c2, "blue")):
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-v", "error",
+                        "-f", "lavfi", "-i", f"color=c={color}:s=1920x1080:r=24:d=3",
+                        "-c:v", "mpeg4", str(clip_path),
+                    ],
+                    check=True,
+                )
+
+            xml_path = root / "graded_compound.xml"
+            xml_path.write_text(
+                f"""<?xml version="1.0" encoding="UTF-8"?>
+<xmeml version="5">
+  <sequence>
+    <name>GradedCompound</name>
+    <rate><timebase>24</timebase><ntsc>FALSE</ntsc></rate>
+    <media>
+      <video>
+        <format><samplecharacteristics><width>1920</width><height>1080</height></samplecharacteristics></format>
+        <track>
+          <clipitem id="c1">
+            <name>001_n_graded.mov</name>
+            <start>0</start><end>48</end><in>0</in><out>48</out>
+            <file id="f1"><name>001_n_graded.mov</name><pathurl>file://localhost{g_n}</pathurl>
+              <rate><timebase>24</timebase><ntsc>FALSE</ntsc></rate><duration>72</duration>
+            </file>
+          </clipitem>
+          <clipitem id="c2">
+            <name>002_comp_sub1_graded.mov</name>
+            <start>48</start><end>96</end><in>12</in><out>60</out>
+            <file id="f2"><name>002_comp_sub1_graded.mov</name><pathurl>file://localhost{g_c1}</pathurl>
+              <rate><timebase>24</timebase><ntsc>FALSE</ntsc></rate><duration>72</duration>
+            </file>
+          </clipitem>
+          <clipitem id="c3">
+            <name>003_comp_sub2_graded.mov</name>
+            <start>96</start><end>144</end><in>0</in><out>48</out>
+            <file id="f3"><name>003_comp_sub2_graded.mov</name><pathurl>file://localhost{g_c2}</pathurl>
+              <rate><timebase>24</timebase><ntsc>FALSE</ntsc></rate><duration>72</duration>
+            </file>
+          </clipitem>
+        </track>
+      </video>
+    </media>
+  </sequence>
+</xmeml>""",
+                encoding="utf-8",
+            )
+
+            preview = preview_graded_relink(draft_dir, xml_path)
+            self.assertEqual(preview["matched_count"], 2)
+            self.assertEqual(preview["compound_expanded_count"], 1)
+            self.assertEqual(preview["expanded_subclips_count"], 2)
+
+            out_root = root / "Exports"
+            res = relink_graded_xml_to_draft(draft_dir, xml_path, output_dir=out_root, relink_mode="stack")
+            self.assertEqual(res["compound_expanded_count"], 1)
+            self.assertEqual(res["expanded_subclips_count"], 2)
+
+            out_info = json.loads((Path(res["new_draft_dir"]) / "draft_info.json").read_text(encoding="utf-8"))
+            t_v1, t_v1g = out_info["tracks"]
+            # Bottom track untouched & hidden; still has original 2 segments (including compound clip)
+            self.assertEqual(t_v1["attribute"], 2)
+            self.assertEqual(len(t_v1["segments"]), 2)
+            self.assertEqual(t_v1["segments"][1]["extra_material_refs"], ["draft-comp-3"])
+
+            # Upper graded track expanded 1 compound slot -> 2 graded sub-clips (total 3 segments)
+            self.assertEqual(len(t_v1g["segments"]), 3)
+            g_sub1, g_sub2 = t_v1g["segments"][1], t_v1g["segments"][2]
+            self.assertNotIn("draft-comp-3", g_sub1.get("extra_material_refs") or [])
+            self.assertNotIn("draft-comp-3", g_sub2.get("extra_material_refs") or [])
+            self.assertEqual(g_sub1["target_timerange"], {"start": 2_000_000, "duration": 2_000_000})
+            self.assertEqual(g_sub1["source_timerange"]["start"], 500_000)  # 12 frames @ 24fps
+            self.assertEqual(g_sub2["target_timerange"], {"start": 4_000_000, "duration": 2_000_000})
+            self.assertEqual(g_sub1["volume"], 0.0)
+            self.assertEqual(g_sub2["volume"], 0.0)
+            mats = {m["id"]: m for m in out_info["materials"]["videos"]}
+            self.assertEqual(mats[g_sub1["material_id"]]["type"], "video")
+            self.assertEqual(mats[g_sub2["material_id"]]["type"], "video")
+
+    def test_exclude_disabled_keyframe_shift_and_handle_offset_compensation(self) -> None:
+        if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
+            self.skipTest("ffmpeg/ffprobe not installed")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            draft_dir = root / "EdgeDraft"
+            tl_id = "TL-EDGE-001"
+            tl_dir = draft_dir / "Timelines" / tl_id
+            tl_dir.mkdir(parents=True)
+
+            # Segment 0: keyframed clip originally starting at src=4.0s (96f), KF at 4.0s & 5.0s
+            # Segment 1: excluded overlay clip (闪红.mov)
+            # Segment 2: clip whose cut shifted -12f in Resolve (still covered by 24f handles)
+            draft_info = {
+                "id": tl_id,
+                "fps": 24.0,
+                "duration": 9_000_000,
+                "canvas_config": {"width": 1440, "height": 1080},
+                "materials": {
+                    "videos": [
+                        {"id": "m0", "local_material_id": "l0", "type": "video", "path": "/Old/a.mov", "material_name": "a.mov", "duration": 20_000_000, "width": 1920, "height": 1080, "has_audio": False},
+                        {"id": "m1", "local_material_id": "l1", "type": "video", "path": "/Old/闪红.mov", "material_name": "闪红.mov", "duration": 10_000_000, "width": 1920, "height": 1080, "has_audio": False},
+                        {"id": "m2", "local_material_id": "l2", "type": "video", "path": "/Old/053.mov", "material_name": "053.mov", "duration": 20_000_000, "width": 1920, "height": 1080, "has_audio": False},
+                    ],
+                },
+                "tracks": [
+                    {
+                        "id": "tr-v1",
+                        "type": "video",
+                        "segments": [
+                            {
+                                "id": "s0",
+                                "material_id": "m0",
+                                "source_timerange": {"start": 4_000_000, "duration": 2_000_000},
+                                "target_timerange": {"start": 0, "duration": 2_000_000},
+                                "volume": 1.0,
+                                "common_keyframes": [
+                                    {
+                                        "id": "kf-x",
+                                        "property_type": "KFTypePositionX",
+                                        "keyframe_list": [
+                                            {"id": "p0", "time_offset": 4_000_000, "values": [0.5]},
+                                            {"id": "p1", "time_offset": 5_000_000, "values": [0.0]},
+                                        ],
+                                    }
+                                ],
+                            },
+                            {
+                                "id": "s1",
+                                "material_id": "m1",
+                                "source_timerange": {"start": 0, "duration": 2_000_000},
+                                "target_timerange": {"start": 2_000_000, "duration": 2_000_000},
+                                "volume": 1.0,
+                            },
+                            {
+                                "id": "s2",
+                                "material_id": "m2",
+                                "source_timerange": {"start": 3_000_000, "duration": 2_000_000},
+                                "target_timerange": {"start": 4_000_000, "duration": 2_000_000},
+                                "volume": 1.0,
+                            },
+                        ],
+                    }
+                ],
+            }
+            draft_meta = {
+                "draft_id": "EDGE-ID",
+                "draft_name": "EdgeDraft",
+                "draft_fold_path": str(draft_dir),
+                "draft_root_path": str(root),
+                "draft_materials": [{"type": 0, "value": []}],
+            }
+            proj_json = {"main_timeline_id": tl_id, "timelines": [{"id": tl_id, "name": "时间线01"}]}
+            for p in (
+                draft_dir / "draft_info.json",
+                draft_dir / "draft_info.json.bak",
+                draft_dir / "template-2.tmp",
+                tl_dir / "draft_info.json",
+                tl_dir / "draft_info.json.bak",
+                tl_dir / "template-2.tmp",
+            ):
+                p.write_text(json.dumps(draft_info, ensure_ascii=False), encoding="utf-8")
+            (draft_dir / "draft_meta_info.json").write_text(json.dumps(draft_meta, ensure_ascii=False), encoding="utf-8")
+            (draft_dir / "Timelines" / "project.json").write_text(json.dumps(proj_json, ensure_ascii=False), encoding="utf-8")
+
+            graded_dir = root / "Graded"
+            graded_dir.mkdir()
+            g0 = graded_dir / "V1-0001_a.mov"
+            g1 = graded_dir / "V1-0002_闪红.mov"
+            g2 = graded_dir / "V1-0003_A003C0053.mov"
+            for cp, col in ((g0, "red"), (g1, "yellow"), (g2, "blue")):
+                subprocess.run(
+                    ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", f"color=c={col}:s=1920x1080:r=24:d=4", "-c:v", "mpeg4", str(cp)],
+                    check=True,
+                )
+
+            xml_path = root / "edge.xml"
+            # Note: c0 has 24f handle (in=24, out=72); c1 is 闪红 (excluded); c_dis is disabled; c2 shifted -12f (start=84..132 vs JY 96..144) with 24f handle!
+            xml_path.write_text(
+                f"""<?xml version="1.0" encoding="UTF-8"?>
+<xmeml version="5">
+  <sequence>
+    <name>EdgeSeq</name>
+    <rate><timebase>24</timebase><ntsc>FALSE</ntsc></rate>
+    <media><video><format><samplecharacteristics><width>1440</width><height>1080</height></samplecharacteristics></format>
+      <track>
+        <clipitem id="c0">
+          <name>a.MOV</name><enabled>TRUE</enabled>
+          <start>0</start><end>48</end><in>24</in><out>72</out>
+          <file id="f0"><name>V1-0001_a.mov</name><pathurl>file://{g0.as_posix()}</pathurl><rate><timebase>24</timebase><ntsc>FALSE</ntsc></rate><duration>96</duration></file>
+        </clipitem>
+        <clipitem id="c1">
+          <name>闪红.mov</name><enabled>TRUE</enabled>
+          <start>48</start><end>96</end><in>24</in><out>72</out>
+          <file id="f1"><name>V1-0002_闪红.mov</name><pathurl>file://{g1.as_posix()}</pathurl><rate><timebase>24</timebase><ntsc>FALSE</ntsc></rate><duration>96</duration></file>
+        </clipitem>
+        <clipitem id="c_dis">
+          <name>disabled_clip.mov</name><enabled>FALSE</enabled>
+          <start>96</start><end>144</end><in>0</in><out>48</out>
+          <file id="fdis"><name>disabled.mov</name><pathurl>file://{g1.as_posix()}</pathurl><rate><timebase>24</timebase><ntsc>FALSE</ntsc></rate><duration>96</duration></file>
+        </clipitem>
+        <clipitem id="c2">
+          <name>A003C0053.MOV</name><enabled>TRUE</enabled>
+          <start>84</start><end>132</end><in>24</in><out>72</out>
+          <file id="f2"><name>V1-0003_A003C0053.mov</name><pathurl>file://{g2.as_posix()}</pathurl><rate><timebase>24</timebase><ntsc>FALSE</ntsc></rate><duration>96</duration></file>
+        </clipitem>
+      </track>
+    </video></media>
+  </sequence>
+</xmeml>""",
+                encoding="utf-8",
+            )
+
+            out_root = root / "Out"
+            res = relink_graded_xml_to_draft(
+                draft_dir,
+                xml_path,
+                output_dir=out_root,
+                exclude_names=("闪红",),
+                relink_mode="stack",
+            )
+            self.assertEqual(res["matched_count"], 2)  # c0 + c2; 闪红 excluded; c_dis ignored
+            out_info = json.loads((Path(res["new_draft_dir"]) / "draft_info.json").read_text(encoding="utf-8"))
+            mats = {m["id"]: m for m in out_info["materials"]["videos"]}
+            t_v1, t_v1g = out_info["tracks"]
+            # V1 had excluded 闪红 -> bottom V1 stays visible, matched s0 & s2 hidden via alpha=0, 闪红 untouched on V1
+            self.assertEqual(t_v1.get("attribute", 0), 0)
+            self.assertEqual(t_v1["segments"][0]["clip"]["alpha"], 0.0)
+            self.assertEqual(mats[t_v1["segments"][1]["material_id"]]["path"], "/Old/闪红.mov")
+            self.assertNotIn("alpha", t_v1["segments"][1].get("clip") or {})
+            self.assertEqual(t_v1["segments"][2]["clip"]["alpha"], 0.0)
+            # Upper graded track ONLY contains the 2 matched graded clips (zero excluded/offline items!)
+            self.assertEqual(len(t_v1g["segments"]), 2)
+            s0, s2 = t_v1g["segments"]
+            # s0: source_timerange.start moved 4_000_000 -> 1_000_000 (-3_000_000), KFs shifted identically!
+            self.assertEqual(s0["source_timerange"]["start"], 1_000_000)
+            kf_pts = s0["common_keyframes"][0]["keyframe_list"]
+            self.assertEqual([p["time_offset"] for p in kf_pts], [1_000_000, 2_000_000])
+            # s2: shifted -12f in Resolve (84 vs 96) -> source_timerange.start compensated +12f (24 + 12 = 36f = 1_500_000 us)!
+            self.assertEqual(s2["source_timerange"]["start"], 1_500_000)
+            self.assertIn("V1-0003_A003C0053.mov", mats[s2["material_id"]]["material_name"])
+
+    def test_editable_compound_clip_resynthesis_and_clear_video_algorithm_cache(self) -> None:
+        if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
+            self.skipTest("ffmpeg/ffprobe not installed")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            draft_dir = root / "EditableCompDraft"
+            tl_id = "TL-ECOMP-001"
+            tl_dir = draft_dir / "Timelines" / tl_id
+            tl_dir.mkdir(parents=True)
+            orig_sub_id = "SUB-ORIG-1234"
+            orig_sub_dir = draft_dir / "subdraft" / orig_sub_id
+            orig_sub_dir.mkdir(parents=True)
+
+            inner_draft = {
+                "id": orig_sub_id,
+                "name": "复合片段A",
+                "fps": 24.0,
+                "duration": 4_000_000,
+                "canvas_config": {"width": 1920, "height": 1080},
+                "materials": {
+                    "videos": [
+                        {"id": "im-1", "local_material_id": "il-1", "type": "video", "path": "/Old/inner1.mov", "material_name": "inner1.mov", "duration": 6_000_000, "width": 1920, "height": 1080, "has_audio": True},
+                        {"id": "im-2", "local_material_id": "il-2", "type": "video", "path": "/Old/inner2.mov", "material_name": "inner2.mov", "duration": 6_000_000, "width": 1920, "height": 1080, "has_audio": False},
+                        {"id": "im-logo", "local_material_id": "il-3", "type": "photo", "path": "/Old/inner_logo.png", "material_name": "inner_logo.png", "duration": 2_000_000, "width": 400, "height": 200, "has_audio": False},
+                    ]
+                },
+                "tracks": [
+                    {
+                        "id": "itr-v1",
+                        "type": "video",
+                        "segments": [
+                            {"id": "iseg-1", "material_id": "im-1", "source_timerange": {"start": 0, "duration": 2_000_000}, "target_timerange": {"start": 0, "duration": 2_000_000}, "volume": 1.0},
+                            {"id": "iseg-2", "material_id": "im-2", "source_timerange": {"start": 0, "duration": 1_000_000}, "target_timerange": {"start": 2_000_000, "duration": 1_000_000}, "volume": 1.0},
+                            {"id": "iseg-logo", "material_id": "im-logo", "source_timerange": {"start": 0, "duration": 1_000_000}, "target_timerange": {"start": 3_000_000, "duration": 1_000_000}, "volume": 0.0},
+                        ],
+                    }
+                ],
+            }
+            (orig_sub_dir / "draft_content.json").write_text(json.dumps(inner_draft, ensure_ascii=False), encoding="utf-8")
+            (orig_sub_dir / "sub_draft_config.json").write_text(json.dumps({"id": orig_sub_id, "project_id": orig_sub_id, "name": "复合片段A"}, ensure_ascii=False), encoding="utf-8")
+
+            draft_info = {
+                "id": tl_id,
+                "fps": 24.0,
+                "duration": 6_000_000,
+                "canvas_config": {"width": 1920, "height": 1080},
+                "materials": {
+                    "videos": [
+                        {
+                            "id": "m-optflow",
+                            "local_material_id": "loc-of",
+                            "type": "video",
+                            "path": "/Old/slowmo.mov",
+                            "material_name": "slowmo.mov",
+                            "duration": 6_000_000,
+                            "width": 1920,
+                            "height": 1080,
+                            "has_audio": False,
+                            "video_algorithm": {
+                                "algorithms": [{"type": "ComplementFrame"}],
+                                "path": "##_draftpath_placeholder_0E685133-18CE-45ED-8CB8-2904A212EC80_##/Resources/videoAlg/old_proxy_cache.mp4",
+                                "complement_frame_config": {"mode": "optical_flow"},
+                            },
+                        },
+                        {
+                            "id": "m-comp",
+                            "local_material_id": "loc-c",
+                            "type": "video",
+                            "path": "##_draftpath_placeholder_0E685133-18CE-45ED-8CB8-2904A212EC80_##/Resources/combination/old_combo_video.mp4",
+                            "material_name": "复合片段A",
+                            "duration": 4_000_000,
+                            "width": 1920,
+                            "height": 1080,
+                            "has_audio": True,
+                        },
+                    ],
+                    "drafts": [
+                        {
+                            "id": "draft-ref-A",
+                            "type": "combination",
+                            "combination_id": "COMB-ORIG-1",
+                            "draft_file_path": f"##_draftpath_placeholder_0E685133-18CE-45ED-8CB8-2904A212EC80_##/subdraft/{orig_sub_id}/draft_content.json",
+                            "draft_cover_path": f"##_draftpath_placeholder_0E685133-18CE-45ED-8CB8-2904A212EC80_##/subdraft/{orig_sub_id}/draft_cover.jpg",
+                            "draft_config_path": f"##_draftpath_placeholder_0E685133-18CE-45ED-8CB8-2904A212EC80_##/subdraft/{orig_sub_id}/sub_draft_config.json",
+                            "draft": inner_draft,
+                        }
+                    ],
+                },
+                "tracks": [
+                    {
+                        "id": "tr-v1",
+                        "type": "video",
+                        "segments": [
+                            {"id": "seg-of", "material_id": "m-optflow", "source_timerange": {"start": 0, "duration": 2_000_000}, "target_timerange": {"start": 0, "duration": 2_000_000}, "volume": 0.0},
+                            {"id": "seg-comp", "material_id": "m-comp", "source_timerange": {"start": 0, "duration": 4_000_000}, "target_timerange": {"start": 2_000_000, "duration": 4_000_000}, "volume": 1.0, "extra_material_refs": ["draft-ref-A"]},
+                        ],
+                    }
+                ],
+            }
+            draft_meta = {"draft_id": "EC-ID", "draft_name": "EditableCompDraft", "draft_fold_path": str(draft_dir), "draft_root_path": str(root), "draft_materials": [{"type": 0, "value": []}]}
+            proj_json = {"main_timeline_id": tl_id, "timelines": [{"id": tl_id, "name": "时间线01"}]}
+            for p in (draft_dir / "draft_info.json", draft_dir / "draft_info.json.bak", draft_dir / "template-2.tmp", tl_dir / "draft_info.json", tl_dir / "draft_info.json.bak", tl_dir / "template-2.tmp"):
+                p.write_text(json.dumps(draft_info, ensure_ascii=False), encoding="utf-8")
+            (draft_dir / "draft_meta_info.json").write_text(json.dumps(draft_meta, ensure_ascii=False), encoding="utf-8")
+            (draft_dir / "Timelines" / "project.json").write_text(json.dumps(proj_json, ensure_ascii=False), encoding="utf-8")
+
+            graded_dir = root / "Graded"
+            graded_dir.mkdir()
+            g_of = graded_dir / "g_slowmo.mov"
+            g_i1 = graded_dir / "g_inner1.mov"
+            g_i2 = graded_dir / "g_inner2.mov"
+            for cp, col in ((g_of, "red"), (g_i1, "green"), (g_i2, "blue")):
+                subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", f"color=c={col}:s=1920x1080:r=24:d=3", "-c:v", "mpeg4", str(cp)], check=True)
+
+            xml_path = root / "ecomp.xml"
+            xml_path.write_text(
+                f"""<?xml version="1.0" encoding="UTF-8"?>
+<xmeml version="5"><sequence><name>EComp</name><rate><timebase>24</timebase><ntsc>FALSE</ntsc></rate>
+<media><video><format><samplecharacteristics><width>1920</width><height>1080</height></samplecharacteristics></format>
+<track>
+  <clipitem id="c0"><name>g_slowmo.mov</name><start>0</start><end>48</end><in>0</in><out>48</out>
+    <file id="f0"><name>g_slowmo.mov</name><pathurl>file://{g_of.as_posix()}</pathurl><rate><timebase>24</timebase><ntsc>FALSE</ntsc></rate><duration>72</duration></file>
+  </clipitem>
+  <clipitem id="c1"><name>g_inner1.mov</name><start>48</start><end>96</end><in>12</in><out>60</out>
+    <file id="f1"><name>g_inner1.mov</name><pathurl>file://{g_i1.as_posix()}</pathurl><rate><timebase>24</timebase><ntsc>FALSE</ntsc></rate><duration>72</duration></file>
+  </clipitem>
+  <clipitem id="c2"><name>g_inner2.mov</name><start>96</start><end>120</end><in>0</in><out>24</out>
+    <file id="f2"><name>g_inner2.mov</name><pathurl>file://{g_i2.as_posix()}</pathurl><rate><timebase>24</timebase><ntsc>FALSE</ntsc></rate><duration>72</duration></file>
+  </clipitem>
+</track></video></media></sequence></xmeml>""",
+                encoding="utf-8",
+            )
+
+            out_root = root / "Out"
+            res = relink_graded_xml_to_draft(draft_dir, xml_path, output_dir=out_root, relink_mode="stack")
+            new_dir = Path(res["new_draft_dir"])
+            out_info = json.loads((new_dir / "draft_info.json").read_text(encoding="utf-8"))
+            mats = {m["id"]: m for m in out_info["materials"]["videos"]}
+            drafts_by_id = {d["id"]: d for d in out_info["materials"]["drafts"]}
+
+            t_v1, t_v1g = out_info["tracks"]
+            # 1) Stale optical-flow video_algorithm cache cleared on graded slowmo clip
+            g_of_mat = mats[t_v1g["segments"][0]["material_id"]]
+            self.assertEqual(g_of_mat["video_algorithm"]["path"], "")
+            self.assertTrue(any("ComplementFrame" in w for w in res["warnings"]))
+
+            # 2) Compound clip was RE-SYNTHESIZED as an editable compound clip (NOT flattened into 2 loose clips!)
+            self.assertEqual(len(t_v1g["segments"]), 2)
+            comp_seg = t_v1g["segments"][1]
+            new_dref = next(r for r in comp_seg["extra_material_refs"] if r in drafts_by_id)
+            self.assertNotEqual(new_dref, "draft-ref-A")
+            # Stale combination pre-render mp4 cache cleared
+            self.assertEqual(mats[comp_seg["material_id"]]["path"], "")
+
+            # 3) Verify inner compound draft JSON + subdraft/<NEW_SUB>/ files on disk
+            new_dentry = drafts_by_id[new_dref]
+            new_sub_id = new_dentry["draft"]["id"]
+            self.assertNotEqual(new_sub_id, orig_sub_id)
+            sub_json_path = new_dir / "subdraft" / new_sub_id / "draft_content.json"
+            self.assertTrue(sub_json_path.is_file())
+            self.assertTrue((new_dir / "subdraft" / new_sub_id / "sub_draft_config.json").is_file())
+            sub_data = json.loads(sub_json_path.read_text(encoding="utf-8"))
+            # Inside the editable compound clip: inner V1 stays visible (has ungraded logo), inner V1 调色回批 has ONLY the 2 graded clips!
+            inner_v1, inner_v1g = sub_data["tracks"]
+            self.assertEqual(inner_v1.get("attribute", 0), 0)
+            self.assertEqual(len(inner_v1g["segments"]), 2)
+            self.assertEqual(inner_v1g["segments"][0]["source_timerange"]["start"], 500_000)  # 12f handle!
 
 
 if __name__ == "__main__":

@@ -29,22 +29,37 @@ from .transform import describe_transform_notes
 
 
 def detect_time_unit(raw: Dict[str, Any]) -> str:
-    """Detect whether timestamps in the draft are microseconds ('us') or nanoseconds ('ns')."""
-    threshold = 10_000_000_000  # >= 10,000s in us (~2.77h) or 10s in ns
-    if int(raw.get("duration") or 0) >= threshold:
-        return "ns"
-    materials = raw.get("materials") or {}
-    for bucket in ("videos", "audios"):
-        for item in materials.get(bucket) or []:
-            if int(item.get("duration") or 0) >= threshold:
-                return "ns"
-    for track in raw.get("tracks", []):
-        for seg in track.get("segments", []):
+    """Detect whether timestamps in the draft are microseconds ('us') or nanoseconds ('ns').
+
+    Note: Still photos in Jianying (e.g. '黑场') have a nominal duration of 10,800,000,000 us
+    (3 hours), so material durations must NOT be used as a naive 10e9 threshold. Instead,
+    inspect actual timeline segment target_timerange durations.
+    """
+    seg_durs: List[int] = []
+    for track in raw.get("tracks") or []:
+        for seg in track.get("segments") or []:
             td = int((seg.get("target_timerange") or {}).get("duration") or 0)
-            if td >= threshold:
-                return "ns"
             if td > 0:
-                return "us"
+                if td < 10_000_000:
+                    # < 10 ms in ns (shorter than a single frame at <=100 fps) -> definitely us
+                    return "us"
+                seg_durs.append(td)
+
+    raw_dur = int(raw.get("duration") or 0)
+    if 0 < raw_dur < 10_000_000:
+        return "us"
+
+    if seg_durs:
+        seg_durs.sort()
+        median_td = seg_durs[len(seg_durs) // 2]
+        # >= 1e9 per segment would mean >= 16.6 minutes median clip length in us (1s in ns)
+        if median_td >= 1_000_000_000:
+            return "ns"
+        return "us"
+
+    # Empty timeline fallback: >= 100s in ns (~27.7h in us, well above 3h photo nominal duration)
+    if raw_dur >= 100_000_000_000:
+        return "ns"
     return "us"
 
 
@@ -90,11 +105,50 @@ def _parse_keyframes(raw_kfs: List[Dict[str, Any]], unit: str) -> ClipKeyframes:
     return kfs
 
 
-def _parse_clip_transform(seg_data: Dict[str, Any]) -> ClipTransform:
+def _detect_black_chroma_screen(
+    extra_refs: Sequence[str],
+    chromas_by_id: Dict[str, Dict[str, Any]],
+) -> str:
+    """If a segment uses Jianying Chroma Key targeting near-black, map to FCP7 'screen' composite mode."""
+    for ref_id in extra_refs:
+        ch = chromas_by_id.get(ref_id)
+        if not ch:
+            continue
+        intensity = float(ch.get("intensity_value") or 0.0)
+        color = str(ch.get("color") or "").strip().lstrip("#")
+        if intensity > 0.05 and len(color) >= 6:
+            try:
+                r = int(color[0:2], 16)
+                g = int(color[2:4], 16)
+                b = int(color[4:6], 16)
+                if max(r, g, b) <= 24:
+                    return "screen"
+            except ValueError:
+                pass
+    return ""
+
+
+def _parse_clip_transform(
+    seg_data: Dict[str, Any],
+    mat_data: Optional[Dict[str, Any]] = None,
+    composite_mode: str = "",
+) -> ClipTransform:
     clip = seg_data.get("clip") or {}
     scale = clip.get("scale") or {}
     trans = clip.get("transform") or {}
     flip = clip.get("flip") or {}
+    crop_left = crop_right = crop_top = crop_bottom = 0.0
+    if isinstance(mat_data, dict):
+        crop = mat_data.get("crop")
+        if isinstance(crop, dict) and crop:
+            ulx = float(crop.get("upper_left_x", 0.0) if crop.get("upper_left_x") is not None else 0.0)
+            urx = float(crop.get("upper_right_x", 1.0) if crop.get("upper_right_x") is not None else 1.0)
+            uly = float(crop.get("upper_left_y", 0.0) if crop.get("upper_left_y") is not None else 0.0)
+            lly = float(crop.get("lower_left_y", 1.0) if crop.get("lower_left_y") is not None else 1.0)
+            crop_left = max(0.0, min(1.0, ulx))
+            crop_right = max(0.0, min(1.0, 1.0 - urx))
+            crop_top = max(0.0, min(1.0, uly))
+            crop_bottom = max(0.0, min(1.0, 1.0 - lly))
     return ClipTransform(
         scale_x=float(scale.get("x", 1.0)),
         scale_y=float(scale.get("y", 1.0)),
@@ -104,7 +158,189 @@ def _parse_clip_transform(seg_data: Dict[str, Any]) -> ClipTransform:
         alpha=float(clip.get("alpha", 1.0)),
         flip_h=bool(flip.get("horizontal", False)),
         flip_v=bool(flip.get("vertical", False)),
+        crop_left=crop_left,
+        crop_right=crop_right,
+        crop_top=crop_top,
+        crop_bottom=crop_bottom,
+        composite_mode=composite_mode,
     )
+
+
+def _eval_kf_curve(pts: List[KeyframePoint], t_us: int) -> float:
+    if len(pts) == 1 or t_us <= pts[0].time_offset_us:
+        return pts[0].value
+    if t_us >= pts[-1].time_offset_us:
+        return pts[-1].value
+    for i in range(len(pts) - 1):
+        a, b = pts[i], pts[i + 1]
+        if a.time_offset_us <= t_us <= b.time_offset_us:
+            span = b.time_offset_us - a.time_offset_us
+            if span <= 0:
+                return b.value
+            frac = (t_us - a.time_offset_us) / span
+            return a.value + (b.value - a.value) * frac
+    return pts[-1].value
+
+
+def _project_wrapper_kfs(
+    wrap_pts: List[KeyframePoint],
+    ov_start: int,
+    ov_end: int,
+    new_src_start: int,
+    sub_spd: float,
+    *,
+    mul: float = 1.0,
+    add: float = 0.0,
+) -> List[KeyframePoint]:
+    if not wrap_pts:
+        return []
+    sample_times = [ov_start]
+    for p in wrap_pts:
+        if ov_start < p.time_offset_us < ov_end:
+            sample_times.append(p.time_offset_us)
+    sample_times.append(ov_end)
+    out: List[KeyframePoint] = []
+    for t_w in sample_times:
+        val = _eval_kf_curve(wrap_pts, t_w) * mul + add
+        t_sub = new_src_start + int(round((t_w - ov_start) * sub_spd))
+        if out and out[-1].time_offset_us == t_sub:
+            out[-1] = KeyframePoint(time_offset_us=t_sub, value=val)
+        else:
+            out.append(KeyframePoint(time_offset_us=t_sub, value=val))
+    return out
+
+
+_FADE_IN_ANIM_NAMES = ("渐显", "淡入", "渐入", "fade in", "fadein")
+_FADE_OUT_ANIM_NAMES = ("渐隐", "淡出", "渐出", "fade out", "fadeout")
+
+
+def _extract_video_animations(
+    extra_refs: List[str],
+    anims_by_id: Dict[str, Dict[str, Any]],
+    unit: str,
+) -> Tuple[int, int, List[Tuple[str, str, int]]]:
+    """Extract fade-in/fade-out durations (us) and unmapped animations from material_animations.
+
+    Returns (fade_in_us, fade_out_us, unmapped_list[(anim_type, name, duration_us)]).
+    """
+    fade_in_us = 0
+    fade_out_us = 0
+    unmapped: List[Tuple[str, str, int]] = []
+    for ref in extra_refs:
+        amat = anims_by_id.get(ref)
+        if not amat:
+            continue
+        for anim in amat.get("animations") or []:
+            if not isinstance(anim, dict):
+                continue
+            atype = str(anim.get("type") or "").strip().lower()
+            aname = str(anim.get("name") or "").strip()
+            aname_l = aname.lower()
+            adur_us = max(0, to_us(anim.get("duration", 0), unit))
+            if adur_us <= 0:
+                continue
+            if atype == "in" and any(k in aname_l for k in _FADE_IN_ANIM_NAMES):
+                fade_in_us = max(fade_in_us, adur_us)
+            elif atype == "out" and any(k in aname_l for k in _FADE_OUT_ANIM_NAMES):
+                fade_out_us = max(fade_out_us, adur_us)
+            else:
+                unmapped.append((atype or "anim", aname or "动画", adur_us))
+    return fade_in_us, fade_out_us, unmapped
+
+
+def _apply_fade_animations_to_alpha_kfs(
+    alpha_kfs: List[KeyframePoint],
+    base_alpha: float,
+    fade_in_us: int,
+    fade_out_us: int,
+    src_start_us: int,
+    src_dur_us: int,
+    speed: float,
+) -> List[KeyframePoint]:
+    """Synthesize linear opacity keyframes from Jianying 渐显/渐隐 animations when no manual alpha keyframes exist."""
+    if alpha_kfs or (fade_in_us <= 0 and fade_out_us <= 0) or src_dur_us <= 0:
+        return alpha_kfs
+    spd = max(0.01, abs(speed))
+    src_end_us = src_start_us + src_dur_us
+    fi_src = min(src_dur_us, int(round(fade_in_us * spd))) if fade_in_us > 0 else 0
+    fo_src = min(src_dur_us, int(round(fade_out_us * spd))) if fade_out_us > 0 else 0
+    a = max(0.0, min(1.0, float(base_alpha)))
+    pts: List[KeyframePoint] = []
+
+    if fi_src > 0 and fo_src > 0:
+        t_in_end = src_start_us + fi_src
+        t_out_start = src_end_us - fo_src
+        if t_in_end < t_out_start:
+            pts = [
+                KeyframePoint(src_start_us, 0.0),
+                KeyframePoint(t_in_end, a),
+                KeyframePoint(t_out_start, a),
+                KeyframePoint(src_end_us, 0.0),
+            ]
+        else:
+            mid = (src_start_us + src_end_us) // 2
+            pts = [
+                KeyframePoint(src_start_us, 0.0),
+                KeyframePoint(mid, a),
+                KeyframePoint(src_end_us, 0.0),
+            ]
+    elif fi_src > 0:
+        pts = [
+            KeyframePoint(src_start_us, 0.0),
+            KeyframePoint(src_start_us + fi_src, a),
+        ]
+    elif fo_src > 0:
+        pts = [
+            KeyframePoint(src_end_us - fo_src, a),
+            KeyframePoint(src_end_us, 0.0),
+        ]
+    return pts
+
+
+def _merge_effect_track_markers(
+    entries: List[Tuple[int, int, str, str]],
+    fps: float,
+) -> List[MarkerIR]:
+    """Group simultaneous unrepresented effect/filter/sticker track clips into clean ranged markers."""
+    if not entries:
+        return []
+    tol_us = max(42_000, int(round(2.5 * 1_000_000.0 / max(1.0, fps))))
+    entries_sorted = sorted(entries, key=lambda e: (e[0], e[1], e[2], e[3]))
+    groups: List[Dict[str, Any]] = []
+    for st, du, kind, name in entries_sorted:
+        placed = False
+        for g in groups:
+            if g["kind"] == kind and abs(g["start"] - st) <= tol_us and abs(g["dur"] - du) <= tol_us:
+                if name not in g["names"]:
+                    g["names"].append(name)
+                g["start"] = min(g["start"], st)
+                g["end"] = max(g["end"], st + du)
+                g["dur"] = g["end"] - g["start"]
+                placed = True
+                break
+        if not placed:
+            groups.append({"kind": kind, "start": st, "end": st + du, "dur": du, "names": [name]})
+
+    kind_labels = {
+        "effect": ("画面特效", "purple"),
+        "filter": ("滤镜轨", "cyan"),
+        "adjust": ("调节层", "cyan"),
+        "sticker": ("贴纸轨", "pink"),
+    }
+    out: List[MarkerIR] = []
+    for g in groups:
+        prefix, color = kind_labels.get(g["kind"], (g["kind"], "purple"))
+        joined = " / ".join(g["names"])
+        out.append(
+            MarkerIR(
+                name=f"{prefix}: {joined}",
+                comment=f"剪映{prefix}（{joined}）无法通过 XML/AAF 直接还原，请在达芬奇按需补做或回批剪映保留。",
+                time_us=g["start"],
+                duration_us=g["dur"],
+                color=color,
+            )
+        )
+    return out
 
 
 def _normalize_hex_color(value: Any, default: str = "#ffffff") -> str:
@@ -352,12 +588,15 @@ def _build_media_assets(
     draft_dir: str = "",
     relink_dirs: Sequence[str] = (),
     relink_existing: bool = False,
+    relink_index: Optional[_RelinkIndex] = None,
+    defer_offline_warnings: bool = False,
 ) -> Tuple[Dict[str, MediaAsset], Dict[str, str]]:
     """Parse materials.* into deduplicated MediaAsset objects and material_id -> media_key map."""
     materials = raw.get("materials") or {}
     assets: Dict[str, MediaAsset] = {}
     mat_to_key: Dict[str, str] = {}
-    relink_index = _RelinkIndex(relink_dirs) if relink_dirs else None
+    if relink_index is None and relink_dirs:
+        relink_index = _RelinkIndex(relink_dirs)
 
     def register_item(item: Dict[str, Any], default_kind: str) -> None:
         mat_id = str(item.get("id") or "")
@@ -387,7 +626,7 @@ def _build_media_assets(
             )
             enrich_media_asset(asset, probe_cache, timeline_fps=draft_fps)
             assets[media_key] = asset
-            if path and not asset.exists:
+            if not defer_offline_warnings and path and not asset.exists:
                 warnings.append(f"Media file not found on disk (will link as offline): {path}")
 
     for v in materials.get("videos") or []:
@@ -410,6 +649,10 @@ def parse_draft_to_timeline(
     draft_dir: str = "",
     relink_dirs: Sequence[str] = (),
     relink_existing: bool = False,
+    flatten_compounds: bool = True,
+    _probe_cache: Optional[MediaProbeCache] = None,
+    _relink_index: Optional[_RelinkIndex] = None,
+    _depth: int = 0,
 ) -> TimelineIR:
     """Convert raw Jianying/CapCut JSON dict into normalized TimelineIR."""
     unit = detect_time_unit(raw)
@@ -432,7 +675,8 @@ def parse_draft_to_timeline(
 
     warnings: List[str] = []
     markers: List[MarkerIR] = []
-    probe_cache = MediaProbeCache(enable_probe=probe_media)
+    probe_cache = _probe_cache if _probe_cache is not None else MediaProbeCache(enable_probe=probe_media)
+    relink_index = _relink_index if _relink_index is not None else (_RelinkIndex(relink_dirs) if relink_dirs else None)
     media_assets, mat_to_key = _build_media_assets(
         raw,
         unit,
@@ -442,18 +686,34 @@ def parse_draft_to_timeline(
         draft_dir=draft_dir,
         relink_dirs=relink_dirs,
         relink_existing=relink_existing,
+        relink_index=relink_index,
+        defer_offline_warnings=True,
     )
 
     materials = raw.get("materials") or {}
+    video_mats = {str(v["id"]): v for v in (materials.get("videos") or []) if isinstance(v, dict) and "id" in v}
+    chromas_by_id = {str(c["id"]): c for c in (materials.get("chromas") or []) if isinstance(c, dict) and "id" in c}
     speeds_by_id = {str(s["id"]): s for s in (materials.get("speeds") or []) if "id" in s}
     transitions_by_id = {str(t["id"]): t for t in (materials.get("transitions") or []) if "id" in t}
     audio_fades_by_id = {str(f["id"]): f for f in (materials.get("audio_fades") or []) if "id" in f}
+    anims_by_id = {str(a["id"]): a for a in (materials.get("material_animations") or []) if isinstance(a, dict) and "id" in a}
+    video_effects_by_id = {str(e["id"]): e for e in (materials.get("video_effects") or []) if isinstance(e, dict) and "id" in e}
+    effects_by_id = {str(e["id"]): e for e in (materials.get("effects") or []) if isinstance(e, dict) and "id" in e}
+    stickers_by_id = {str(st["id"]): st for st in (materials.get("stickers") or []) if isinstance(st, dict) and "id" in st}
     texts_by_id = {str(tx["id"]): tx for tx in (materials.get("texts") or []) if "id" in tx}
+    drafts_by_id: Dict[str, Dict[str, Any]] = {
+        str(d["id"]): d["draft"]
+        for d in (materials.get("drafts") or [])
+        if isinstance(d, dict) and d.get("id") and isinstance(d.get("draft"), dict)
+    }
 
     raw_tracks = raw.get("tracks") or []
     tracks_out: List[TrackIR] = []
+    extra_flattened_tracks: List[TrackIR] = []
     subtitle_tracks_out: List[SubtitleTrackIR] = []
     skipped_track_types: Dict[str, int] = {}
+    raw_effect_marker_entries: List[Tuple[int, int, str, str]] = []
+    flattened_compound_count = 0
 
     for idx, tr in enumerate(raw_tracks):
         raw_segs = tr.get("segments") or []
@@ -510,6 +770,16 @@ def parse_draft_to_timeline(
 
         if tr_type not in ("video", "audio"):
             skipped_track_types[tr_type] = skipped_track_types.get(tr_type, 0) + 1
+            for seg in raw_segs:
+                target_tr = seg.get("target_timerange") or {}
+                st_us = to_us(target_tr.get("start", 0), unit)
+                du_us = to_us(target_tr.get("duration", 0), unit)
+                if du_us <= 0:
+                    continue
+                mid = str(seg.get("material_id") or "")
+                mat_obj = video_effects_by_id.get(mid) or effects_by_id.get(mid) or stickers_by_id.get(mid) or {}
+                eff_name = str(mat_obj.get("name") or mat_obj.get("material_name") or tr_type).strip()
+                raw_effect_marker_entries.append((st_us, du_us, tr_type, eff_name))
             continue
         raw_segs = tr.get("segments") or []
         # Jianying sometimes puts render_index on segments (`track_render_index` / `render_index`)
@@ -520,13 +790,6 @@ def parse_draft_to_timeline(
 
         segments_out: List[SegmentIR] = []
         for seg in raw_segs:
-            mat_id = str(seg.get("material_id") or "")
-            media_key = mat_to_key.get(mat_id, "")
-            if not media_key or media_key not in media_assets:
-                warnings.append(f"Skipped segment {seg.get('id', '?')}: missing material {mat_id}")
-                continue
-
-            asset = media_assets[media_key]
             target_tr = seg.get("target_timerange") or {}
             target_start_us = to_us(target_tr.get("start", 0), unit)
             target_dur_us = to_us(target_tr.get("duration", 0), unit)
@@ -542,11 +805,231 @@ def parse_draft_to_timeline(
                 source_dur_us = target_dur_us
 
             extra_refs = [str(r) for r in (seg.get("extra_material_refs") or [])]
+
+            # Auto-flatten Jianying compound clips (materials.drafts) into real source segments
+            compound_ref = next((r for r in extra_refs if r in drafts_by_id), None) if (flatten_compounds and _depth < 8) else None
+            if compound_ref is not None:
+                sub_raw = drafts_by_id[compound_ref]
+                sub_tl = parse_draft_to_timeline(
+                    sub_raw,
+                    probe_media=probe_media,
+                    draft_dir=draft_dir,
+                    relink_dirs=relink_dirs,
+                    relink_existing=relink_existing,
+                    flatten_compounds=True,
+                    _probe_cache=probe_cache,
+                    _relink_index=relink_index,
+                    _depth=_depth + 1,
+                )
+                wrap_speed_info = _extract_speed_info(
+                    seg, extra_refs, speeds_by_id, source_dur_us, target_dur_us, fps
+                )
+                wrap_speed = max(0.01, wrap_speed_info.speed)
+                wrap_vol = float(seg.get("volume", 1.0))
+                wrap_mute = bool(seg.get("mute", False) or tr.get("mute", False))
+                wrap_mat = video_mats.get(str(seg.get("material_id") or ""))
+                wrap_transform = _parse_clip_transform(seg, wrap_mat)
+                wrap_kfs = _parse_keyframes(seg.get("common_keyframes") or [], unit)
+                wrap_fi_us, wrap_fo_us, wrap_unmapped_anims = _extract_video_animations(extra_refs, anims_by_id, unit)
+                if tr_type == "video":
+                    wrap_kfs.alpha = _apply_fade_animations_to_alpha_kfs(
+                        wrap_kfs.alpha,
+                        wrap_transform.alpha,
+                        wrap_fi_us,
+                        wrap_fo_us,
+                        source_start_us,
+                        source_dur_us,
+                        wrap_speed,
+                    )
+                    for atype, aname, adur_us in wrap_unmapped_anims:
+                        lbl = "入场动画" if atype == "in" else ("出场动画" if atype == "out" else "动画")
+                        markers.append(
+                            MarkerIR(
+                                name=f"未支持{lbl}: {aname}",
+                                comment=f"剪映复合片段上的{lbl}「{aname}」无法通过 XML/AAF 直接还原。",
+                                time_us=target_start_us if atype != "out" else max(target_start_us, target_start_us + target_dur_us - adur_us),
+                                duration_us=min(target_dur_us, adur_us),
+                                color="cyan",
+                            )
+                        )
+                win_start = source_start_us
+                win_end = source_start_us + source_dur_us
+
+                def _clip_sub_segments(sub_segs: List[SegmentIR]) -> List[SegmentIR]:
+                    out_list: List[SegmentIR] = []
+                    for ss in sub_segs:
+                        s_start = ss.target_start_us
+                        s_end = ss.target_start_us + ss.target_duration_us
+                        ov_start = max(s_start, win_start)
+                        ov_end = min(s_end, win_end)
+                        if ov_end <= ov_start:
+                            continue
+                        left_trim = ov_start - s_start
+                        vis_dur = ov_end - ov_start
+                        sub_spd = max(0.01, ss.speed.speed)
+                        new_src_start = ss.source_start_us + int(round(left_trim * sub_spd))
+                        new_src_dur = max(1, int(round(vis_dur * sub_spd)))
+                        new_tgt_start = target_start_us + int(round((ov_start - win_start) / wrap_speed))
+                        new_tgt_dur = max(1, int(round(vis_dur / wrap_speed)))
+
+                        combined_speed = SpeedInfo(
+                            speed=ss.speed.speed * wrap_speed,
+                            reverse=(ss.speed.reverse != wrap_speed_info.reverse),
+                            is_curve=(ss.speed.is_curve or wrap_speed_info.is_curve),
+                            curve_points=ss.speed.curve_points or wrap_speed_info.curve_points,
+                        )
+                        comp_transform = ClipTransform(
+                            scale_x=ss.transform.scale_x * wrap_transform.scale_x,
+                            scale_y=ss.transform.scale_y * wrap_transform.scale_y,
+                            pos_x=ss.transform.pos_x * wrap_transform.scale_x + wrap_transform.pos_x,
+                            pos_y=ss.transform.pos_y * wrap_transform.scale_y + wrap_transform.pos_y,
+                            rotation=ss.transform.rotation + wrap_transform.rotation,
+                            alpha=ss.transform.alpha * wrap_transform.alpha,
+                            flip_h=(ss.transform.flip_h != wrap_transform.flip_h),
+                            flip_v=(ss.transform.flip_v != wrap_transform.flip_v),
+                            crop_left=max(ss.transform.crop_left, wrap_transform.crop_left),
+                            crop_right=max(ss.transform.crop_right, wrap_transform.crop_right),
+                            crop_top=max(ss.transform.crop_top, wrap_transform.crop_top),
+                            crop_bottom=max(ss.transform.crop_bottom, wrap_transform.crop_bottom),
+                        )
+                        comp_kfs = ClipKeyframes(
+                            pos_x=ss.keyframes.pos_x or _project_wrapper_kfs(wrap_kfs.pos_x, ov_start, ov_end, new_src_start, sub_spd, add=ss.transform.pos_x),
+                            pos_y=ss.keyframes.pos_y or _project_wrapper_kfs(wrap_kfs.pos_y, ov_start, ov_end, new_src_start, sub_spd, add=ss.transform.pos_y),
+                            scale_x=ss.keyframes.scale_x or _project_wrapper_kfs(wrap_kfs.scale_x, ov_start, ov_end, new_src_start, sub_spd, mul=ss.transform.scale_x),
+                            scale_y=ss.keyframes.scale_y or _project_wrapper_kfs(wrap_kfs.scale_y, ov_start, ov_end, new_src_start, sub_spd, mul=ss.transform.scale_y),
+                            rotation=ss.keyframes.rotation or _project_wrapper_kfs(wrap_kfs.rotation, ov_start, ov_end, new_src_start, sub_spd, add=ss.transform.rotation),
+                            alpha=ss.keyframes.alpha or _project_wrapper_kfs(wrap_kfs.alpha, ov_start, ov_end, new_src_start, sub_spd, mul=ss.transform.alpha),
+                            volume=ss.keyframes.volume or _project_wrapper_kfs(wrap_kfs.volume, ov_start, ov_end, new_src_start, sub_spd, mul=ss.volume),
+                        )
+                        if ss.media_key in sub_tl.media:
+                            media_assets.setdefault(ss.media_key, sub_tl.media[ss.media_key])
+                        out_list.append(
+                            SegmentIR(
+                                segment_id=f"{seg.get('id', 'cmp')}_{ss.segment_id}",
+                                material_id=ss.material_id,
+                                media_key=ss.media_key,
+                                track_type=ss.track_type,
+                                target_start_us=new_tgt_start,
+                                target_duration_us=new_tgt_dur,
+                                source_start_us=new_src_start,
+                                source_duration_us=new_src_dur,
+                                speed=combined_speed,
+                                volume=ss.volume * wrap_vol,
+                                mute=(ss.mute or wrap_mute),
+                                transform=comp_transform,
+                                keyframes=comp_kfs,
+                                audio_fade=ss.audio_fade,
+                                outgoing_transition=ss.outgoing_transition if ov_end == s_end else None,
+                                has_embedded_audio=ss.has_embedded_audio,
+                                audio_separated=ss.audio_separated,
+                                notes=list(ss.notes) + [f"Flattened from compound clip ({compound_ref[:8]})"],
+                            )
+                        )
+                    return out_list
+
+                same_type_tracks = [st for st in sub_tl.tracks if st.track_type == tr_type and st.segments]
+                other_type_tracks = [st for st in sub_tl.tracks if st.track_type != tr_type and st.segments]
+                if same_type_tracks or other_type_tracks:
+                    flattened_compound_count += 1
+                    for st_i, st in enumerate(same_type_tracks):
+                        clipped = _clip_sub_segments(st.segments)
+                        if not clipped:
+                            continue
+                        if st_i == 0:
+                            segments_out.extend(clipped)
+                        else:
+                            extra_flattened_tracks.append(
+                                TrackIR(
+                                    track_id=f"cmp-{compound_ref[:8]}-{tr_type}-{st_i}",
+                                    track_type=tr_type,
+                                    name=f"Compound {tr_type} +{st_i}",
+                                    render_index=tr_render_index + st_i,
+                                    mute=wrap_mute or st.mute,
+                                    segments=clipped,
+                                )
+                            )
+                    for ot_i, ot in enumerate(other_type_tracks):
+                        clipped = _clip_sub_segments(ot.segments)
+                        if clipped:
+                            extra_flattened_tracks.append(
+                                TrackIR(
+                                    track_id=f"cmp-{compound_ref[:8]}-{ot.track_type}-{ot_i}",
+                                    track_type=ot.track_type,
+                                    name=f"Compound {ot.track_type}",
+                                    render_index=100 + ot_i,
+                                    mute=wrap_mute or ot.mute,
+                                    segments=clipped,
+                                )
+                            )
+                    for sub_st in sub_tl.subtitle_tracks:
+                        clipped_subs: List[SubtitleSegmentIR] = []
+                        for ssub in sub_st.segments:
+                            ov_start = max(ssub.target_start_us, win_start)
+                            ov_end = min(ssub.target_start_us + ssub.target_duration_us, win_end)
+                            if ov_end <= ov_start:
+                                continue
+                            clipped_subs.append(
+                                SubtitleSegmentIR(
+                                    segment_id=f"{seg.get('id', 'cmp')}_{ssub.segment_id}",
+                                    material_id=ssub.material_id,
+                                    text=ssub.text,
+                                    target_start_us=target_start_us + int(round((ov_start - win_start) / wrap_speed)),
+                                    target_duration_us=max(1, int(round((ov_end - ov_start) / wrap_speed))),
+                                    transform=ssub.transform,
+                                    keyframes=ssub.keyframes,
+                                    style=ssub.style,
+                                )
+                            )
+                        if clipped_subs:
+                            subtitle_tracks_out.append(
+                                SubtitleTrackIR(
+                                    track_id=f"cmp-{compound_ref[:8]}-sub",
+                                    track_type="text",
+                                    name=sub_st.name,
+                                    render_index=sub_st.render_index,
+                                    mute=sub_st.mute,
+                                    segments=clipped_subs,
+                                )
+                            )
+                    continue
+
+            mat_id = str(seg.get("material_id") or "")
+            media_key = mat_to_key.get(mat_id, "")
+            if not media_key or media_key not in media_assets:
+                warnings.append(f"Skipped segment {seg.get('id', '?')}: missing material {mat_id}")
+                continue
+
+            asset = media_assets[media_key]
             speed_info = _extract_speed_info(
                 seg, extra_refs, speeds_by_id, source_dur_us, target_dur_us, fps
             )
-            transform = _parse_clip_transform(seg)
+            comp_mode = _detect_black_chroma_screen(extra_refs, chromas_by_id)
+            transform = _parse_clip_transform(seg, video_mats.get(mat_id), composite_mode=comp_mode)
             keyframes = _parse_keyframes(seg.get("common_keyframes") or [], unit)
+
+            # Video fade-in / fade-out animations (渐显/渐隐) -> Opacity keyframes; others -> Markers
+            if tr_type == "video":
+                anim_fi_us, anim_fo_us, unmapped_anims = _extract_video_animations(extra_refs, anims_by_id, unit)
+                keyframes.alpha = _apply_fade_animations_to_alpha_kfs(
+                    keyframes.alpha,
+                    transform.alpha,
+                    anim_fi_us,
+                    anim_fo_us,
+                    source_start_us,
+                    source_dur_us,
+                    speed_info.speed,
+                )
+                for atype, aname, adur_us in unmapped_anims:
+                    lbl = "入场动画" if atype == "in" else ("出场动画" if atype == "out" else "动画")
+                    markers.append(
+                        MarkerIR(
+                            name=f"未支持{lbl}: {aname}",
+                            comment=f"剪映片段 '{asset.name}' 上的{lbl}「{aname}」无法通过 XML/AAF 直接还原。",
+                            time_us=target_start_us if atype != "out" else max(target_start_us, target_start_us + target_dur_us - adur_us),
+                            duration_us=min(target_dur_us, adur_us),
+                            color="cyan",
+                        )
+                    )
 
             # Audio fade
             fade_ir: Optional[AudioFadeIR] = None
@@ -577,18 +1060,23 @@ def parse_draft_to_timeline(
 
             notes = describe_transform_notes(transform) if tr_type == "video" else []
             if speed_info.is_curve:
-                notes.append(
-                    f"Curve speed detected (approximated as constant {speed_info.speed:.2f}x)."
-                )
-                markers.append(
-                    MarkerIR(
-                        name=f"Curve Speed ({speed_info.speed:.2f}x)",
-                        comment="Jianying curve speed approximated as constant speed in FCP7 XML.",
-                        time_us=target_start_us,
-                        duration_us=target_dur_us,
-                        color="yellow",
+                if speed_info.curve_points:
+                    notes.append(
+                        f"Curve speed detected (avg {speed_info.speed:.2f}x; exported as variable speed ramp in XML)."
                     )
-                )
+                else:
+                    notes.append(
+                        f"Curve speed detected (approximated as constant {speed_info.speed:.2f}x)."
+                    )
+                    markers.append(
+                        MarkerIR(
+                            name=f"Curve Speed ({speed_info.speed:.2f}x)",
+                            comment="Jianying curve speed approximated as constant speed (no curve_points present).",
+                            time_us=target_start_us,
+                            duration_us=target_dur_us,
+                            color="yellow",
+                        )
+                    )
 
             volume = float(seg.get("volume", 1.0))
             mute = bool(seg.get("mute", False) or tr.get("mute", False))
@@ -639,9 +1127,25 @@ def parse_draft_to_timeline(
             )
         )
 
+    tracks_out.extend(extra_flattened_tracks)
+
+    # Prune unused compound wrapper materials and emit offline warnings only for referenced assets
+    used_media_keys = {s.media_key for t in tracks_out for s in t.segments}
+    if used_media_keys:
+        media_assets = {k: v for k, v in media_assets.items() if k in used_media_keys}
+    if _depth == 0:
+        for asset in media_assets.values():
+            if asset.path and not asset.exists:
+                warnings.append(f"Media file not found on disk (will link as offline): {asset.path}")
+        if flattened_compound_count > 0:
+            warnings.append(f"已自动展开 {flattened_compound_count} 处复合片段为真实子素材片段。")
+
+    if raw_effect_marker_entries:
+        markers.extend(_merge_effect_track_markers(raw_effect_marker_entries, fps))
+
     if skipped_track_types:
         summary = ", ".join(f"{k}x{v}" for k, v in sorted(skipped_track_types.items()))
-        warnings.append(f"Non-video/audio tracks not represented in FCP7 XML: {summary}")
+        warnings.append(f"Non-video/audio tracks not represented in FCP7 XML (marked on timeline): {summary}")
 
     # Sort tracks: video first by render_index asc (V1, V2, ...), then audio by render_index asc
     video_tracks = [t for t in tracks_out if t.track_type == "video"]
